@@ -1,0 +1,260 @@
+using System.Windows;
+using System.Windows.Controls;
+using ExcelDiff.Core;
+using Microsoft.Win32;
+
+namespace ExcelDiff.App;
+
+internal static class Dialogs
+{
+    internal static OpenRequest? ThreeFiles(Window owner)
+    {
+        var dialog = new Form(owner, "打开三方合并", 720, 300);
+        var original = FileInput(dialog, "共同原版");
+        var mine = FileInput(dialog, "我的版本");
+        var theirs = FileInput(dialog, "对方版本");
+        OpenRequest? result = null;
+        dialog.Finish("开始合并", () =>
+        {
+            if (new[] { original, mine, theirs }.Any(input => string.IsNullOrWhiteSpace(input.Text)))
+                throw new ArgumentException("请选择共同原版、我的版本和对方版本。");
+            result = new(mine.Text.Trim(), theirs.Text.Trim(), original.Text.Trim());
+        });
+        return dialog.ShowDialog() == true ? result : null;
+    }
+
+    internal static Side? ChooseBottom(Window owner)
+    {
+        var dialog = new Form(owner, "选择合并底稿", 460, 230);
+        dialog.Hint("结果会沿用底稿的单元格格式。之后可从任一侧采纳改动。");
+        var choice = dialog.Pick("合并底稿", new[] { "左侧工作簿", "右侧工作簿" });
+        dialog.Finish("开始挑选", () => { });
+        return dialog.ShowDialog() == true ? choice.SelectedIndex == 0 ? Side.Mine : Side.Theirs : null;
+    }
+
+    internal static BySide<SheetSource?>? PairSheets(Window owner, IReadOnlyList<SheetMatch> matches, SheetMatch? current,
+        bool threeWay)
+    {
+        var dialog = new Form(owner, "手工配对工作表", 600, threeWay ? 335 : 285);
+        dialog.Hint("为改名的工作表选择对应版本。只选择一个版本可解除该工作表的现有配对。");
+        var sources = new BySide<ComboBox?>();
+        foreach (var side in threeWay ? new[] { Side.Base, Side.Mine, Side.Theirs } : [Side.Mine, Side.Theirs])
+        {
+            var available = matches.Select(match => match.Sources[side]).OfType<SheetSource>().ToArray();
+            var choices = new[] { new SheetOption(null) }.Concat(available.Select(source => new SheetOption(source))).ToArray();
+            var picker = dialog.Pick(Role(side, threeWay), choices);
+            picker.SelectedIndex = Array.IndexOf(available, current?.Sources[side]) + 1;
+            sources = sources.With(side, picker);
+        }
+        BySide<SheetSource?> result = default;
+        dialog.Finish("应用配对", () =>
+        {
+            result = sources.Select(picker => (picker?.SelectedItem as SheetOption)?.Source);
+            if (result.Base is null && result.Mine is null && result.Theirs is null)
+                throw new ArgumentException("请选择至少一个版本的工作表。");
+        });
+        return dialog.ShowDialog() == true ? result : null;
+    }
+
+    internal static MatchRules? Match(Window owner, SheetAlignment sheet)
+    {
+        var dialog = new Form(owner, "表头、主键与列配对", 760, 690);
+        var rules = sheet.Rules;
+        var anchor = sheet.Data.Base is not null ? Side.Base : sheet.Data.Mine is not null ? Side.Mine : Side.Theirs;
+        var threeWay = sheet.Data.Base is not null;
+        var header = dialog.Text("表头行数", rules.HeaderRows.ToString());
+        var start = dialog.Text("数据起始行", rules.DataStart.ToString());
+        var mode = dialog.Pick("主键模式", new[] { "自动建议", "指定主键列", "按 Excel 行号" });
+        mode.SelectedIndex = rules.KeyColumns is null ? 0 : rules.KeyColumns.Length > 0 ? 1 : 2;
+        var keys = dialog.Text("主键列", rules.KeyColumns is { Length: > 0 }
+            ? string.Join(", ", rules.KeyColumns.Select(Address.Letters)) : "");
+        keys.ToolTip = "输入基准侧列字母。联合主键示例 A, B。";
+        keys.IsEnabled = mode.SelectedIndex == 1;
+        mode.SelectionChanged += (_, _) => keys.IsEnabled = mode.SelectedIndex == 1;
+        dialog.Hint($"列字母以「{Role(anchor, threeWay)}」为基准。联合主键示例 A, B。");
+        var names = new[] { Side.Base, Side.Mine, Side.Theirs }.Where(side => sheet.Data[side] is not null).ToArray();
+        var candidates = sheet.Candidates.Append(sheet.Key).OfType<KeyCandidate>().DistinctBy(key =>
+            string.Join(",", key.Columns)).ToArray();
+        if (candidates.Length > 0)
+        {
+            var evidence = candidates.Select(candidate =>
+            {
+                var columns = string.Join(" + ", candidate.Columns.Select(id =>
+                    $"{Address.Letters(sheet.ColumnsById[id].Positions[anchor])} {sheet.ColumnsById[id].Label}"));
+                return columns + "  ·  " + (candidate.Unique ? candidate.Automatic ? "各版本唯一" : "各版本唯一，可手动选用" : string.Join("；", names.Select(side =>
+                    $"{Role(side, threeWay)} 空键 {Rows(candidate.Empty[side])}，重复 {Rows(candidate.Duplicate[side])}")));
+            }).ToArray();
+            var picker = dialog.Pick("主键候选", new[] { "选择一个候选可填入主键列" }.Concat(evidence).ToArray());
+            picker.SelectionChanged += (_, _) =>
+            {
+                if (picker.SelectedIndex <= 0) return;
+                mode.SelectedIndex = 1;
+                keys.Text = string.Join(", ", candidates[picker.SelectedIndex - 1].Columns.Select(Address.Letters));
+            };
+        }
+        var controls = new Dictionary<Side, TextBox>();
+        foreach (var side in names.Where(side => side != anchor))
+        {
+            var pairs = rules.ColumnPairs?.GetValueOrDefault(side);
+            controls.Add(side, dialog.Text($"{Role(side, threeWay)}列配对", pairs is null ? "" :
+                string.Join(", ", pairs.Select(pair => Address.Letters(pair.Key) + "=" + Address.Letters(pair.Value)))));
+        }
+        dialog.Hint("人工配对示例 B=D, F=E。等号左侧为基准列，右侧为该版本列。清空即恢复自动匹配。");
+        var list = new TextBox
+        {
+            IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap, MinHeight = 160, MaxHeight = 235,
+            FontFamily = new("Consolas, Microsoft YaHei UI"), VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new(0, 6, 0, 0),
+            Text = string.Join(Environment.NewLine, sheet.Columns.Select(column => string.Join("   |   ", names.Select(side =>
+                $"{Role(side, threeWay)} {Address.Letters(column.Positions[side]),-3} " +
+                (column.Positions[side] == 0 ? "缺少" : column.Labels[side])))))
+        };
+        dialog.Fields.Children.Add(list);
+        MatchRules? result = null;
+        dialog.Finish("应用匹配规则", () =>
+        {
+            if (!int.TryParse(header.Text, out var headerRows) || !int.TryParse(start.Text, out var dataStart) ||
+                headerRows < 0 || dataStart <= headerRows || dataStart > Address.MaxRow)
+                throw new ArgumentException("请输入有效的表头行数和数据起始行号。");
+            int[]? key = mode.SelectedIndex switch
+            {
+                0 => null, 1 => Pieces(keys.Text).Select(ColumnNumber).ToArray(), _ => []
+            };
+            if (mode.SelectedIndex == 1 && key?.Length == 0) throw new ArgumentException("请输入至少一个主键列。");
+            var mappings = new Dictionary<Side, Dictionary<int, int>>();
+            foreach (var (side, input) in controls)
+            {
+                var values = new Dictionary<int, int>();
+                foreach (var expression in Pieces(input.Text))
+                {
+                    var parts = expression.Split('=', StringSplitOptions.TrimEntries);
+                    if (parts.Length != 2 || !values.TryAdd(ColumnNumber(parts[0]), ColumnNumber(parts[1])))
+                        throw new ArgumentException($"无法读取列配对「{expression}」。示例 B=D。");
+                }
+                if (values.Count > 0) mappings.Add(side, values);
+            }
+            result = new(headerRows, dataStart, key, mappings);
+        });
+        return dialog.ShowDialog() == true ? result : null;
+    }
+
+    private static string Role(Side side, bool threeWay) => side switch
+    {
+        Side.Base => "共同原版", Side.Mine => threeWay ? "我的版本" : "左侧", _ => threeWay ? "对方版本" : "右侧"
+    };
+
+    private static string[] Pieces(string text) => text.Split([',', '，', '\r', '\n'],
+        StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+    private static int ColumnNumber(string letters)
+    {
+        if (letters.Length is < 1 or > 3 || !letters.All(char.IsAsciiLetter) ||
+            Address.ColumnNumber(letters) is var number && number > Address.MaxColumn)
+            throw new ArgumentException($"列字母「{letters}」超出 Excel 范围。");
+        return Address.ColumnNumber(letters);
+    }
+
+    private static string Rows(int[] rows) => rows.Length == 0 ? "无" : string.Join(", ", rows.Take(12)) +
+        (rows.Length > 12 ? $"… 共 {rows.Length} 行" : "");
+
+    private static TextBox FileInput(Form dialog, string title)
+    {
+        var picker = new Button { Content = "浏览…", Padding = new(10, 4, 10, 4), Margin = new(7, 0, 0, 0) };
+        var dock = new DockPanel();
+        DockPanel.SetDock(picker, Dock.Right);
+        dock.Children.Add(picker);
+        var editor = new TextBox { Padding = new(5), VerticalContentAlignment = VerticalAlignment.Center };
+        dock.Children.Add(editor);
+        dialog.Add(title, dock);
+        picker.Click += (_, _) =>
+        {
+            var file = new OpenFileDialog
+            {
+                Title = "选择" + title, Filter = "Excel 工作簿 (*.xlsx)|*.xlsx|所有文件|*.*", CheckFileExists = true
+            };
+            if (file.ShowDialog(dialog) == true) editor.Text = file.FileName;
+        };
+        return editor;
+    }
+
+    private sealed record SheetOption(SheetSource? Source)
+    {
+        public override string ToString() => Source?.Name ?? "缺少";
+    }
+
+    private sealed class Form : Window
+    {
+        private readonly DockPanel container = new() { Margin = new(18) };
+
+        public StackPanel Fields { get; } = new();
+
+        public Form(Window owner, string title, int width, int height)
+        {
+            Owner = owner;
+            Title = title;
+            Width = width;
+            Height = height;
+            MaxHeight = SystemParameters.WorkArea.Height - 20;
+            MinWidth = 430;
+            MinHeight = 200;
+            WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            Background = MainWindow.Brush("#F4F8FA");
+            Foreground = MainWindow.Brush("#172B36");
+            FontFamily = owner.FontFamily;
+            FontSize = 13;
+            ShowInTaskbar = false;
+            Content = container;
+        }
+
+        public void Add(string title, UIElement editor)
+        {
+            var line = new DockPanel { Margin = new(0, 3, 0, 5) };
+            var label = new TextBlock { Text = title, Width = 130, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(label, Dock.Left);
+            line.Children.Add(label);
+            line.Children.Add(editor);
+            Fields.Children.Add(line);
+        }
+
+        public TextBox Text(string title, string value)
+        {
+            var box = new TextBox { Text = value, Padding = new(5), VerticalContentAlignment = VerticalAlignment.Center };
+            Add(title, box);
+            return box;
+        }
+
+        public ComboBox Pick<T>(string title, IReadOnlyList<T> choices)
+        {
+            var box = new ComboBox { ItemsSource = choices, SelectedIndex = 0, MinHeight = 28, MaxDropDownHeight = 340 };
+            Add(title, box);
+            return box;
+        }
+
+        public void Hint(string text) => Fields.Children.Add(new TextBlock
+        {
+            Text = text, TextWrapping = TextWrapping.Wrap, Foreground = MainWindow.Brush("#536977"),
+            Margin = new(0, 5, 0, 8)
+        });
+
+        public void Finish(string done, Action action)
+        {
+            var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new(0, 12, 0, 0) };
+            DockPanel.SetDock(buttons, Dock.Bottom);
+            var cancel = new Button { Content = "取消", IsCancel = true, Padding = new(12, 5, 12, 5), Margin = new(0, 0, 8, 0) };
+            var accept = new Button
+            {
+                Content = done, IsDefault = true, Padding = new(14, 5, 14, 5), Background = MainWindow.Brush("#00685E"),
+                Foreground = System.Windows.Media.Brushes.White
+            };
+            accept.Click += (_, _) =>
+            {
+                try { action(); DialogResult = true; }
+                catch (ArgumentException error) { MessageBox.Show(this, error.Message, Title, MessageBoxButton.OK, MessageBoxImage.Warning); }
+            };
+            buttons.Children.Add(cancel);
+            buttons.Children.Add(accept);
+            container.Children.Add(buttons);
+            container.Children.Add(new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = Fields });
+        }
+    }
+}

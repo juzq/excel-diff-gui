@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="src/ExcelDiff.Core/ExcelDiff.Core.csproj" />
+  <Project Path="src/ExcelDiff.OpenXml/ExcelDiff.OpenXml.csproj" />
+  <Project Path="src/ExcelDiff.App/ExcelDiff.App.csproj" />
+  <Project Path="tests/ExcelDiff.Tests/ExcelDiff.Tests.csproj" />
+</Solution>
