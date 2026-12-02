@@ -17,10 +17,9 @@ public partial class MainWindow
         var item = current;
         await Busy("正在应用匹配设置…", async token =>
         {
-            var alignment = await Task.Run(() => new SheetAlignment(item.Match, rules, token), token);
-            threeWayReview?.Reconfigure(alignment);
-            item.Alignment = alignment;
-            item.Update(threeWayReview?.Get(item.Match));
+            var comparison = await Task.Run(() => new SheetComparison(new(item.Match, rules, token), token), token);
+            threeWayReview?.Reconfigure(comparison.Alignment);
+            item.SetComparison(comparison, threeWayReview?.Get(item.Match));
             ResetSelection();
             RefreshSheetList(item);
             try { preferences.Put(files, item.Match, rules); }
@@ -43,10 +42,10 @@ public partial class MainWindow
         if (touched.Length == 1 && touched[0].Match == newMatch) return;
         await Busy("正在配对工作表…", async token =>
         {
-            var newAlignment = await Task.Run(() => CreateAlignment(newMatch, token), token);
+            var comparison = await Task.Run(() => CreateComparison(files, newMatch, token), token);
             threeWayReview?.Forget(touched.Select(item => item.Match));
-            var next = new SheetItem(newMatch) { Alignment = newAlignment };
-            next.Update(threeWayReview?.Register(newAlignment));
+            var next = new SheetItem(newMatch);
+            next.SetComparison(comparison, threeWayReview?.Register(comparison.Alignment));
             var byMatch = sheets.ToDictionary(item => item.Match);
             sheets = Preferences.Pair(sheets.Select(item => item.Match).ToArray(), pair).Select(match =>
                 match == newMatch ? next : byMatch.GetValueOrDefault(match) ?? new SheetItem(match)).ToList();
@@ -198,16 +197,18 @@ public partial class MainWindow
     {
         var path = changed == Side.Mine ? mineInputPath! : files.Theirs!.Path;
         if (changed == Side.Mine && svnTarget is { } output && history.HasApplied(output.Path)) path = output.Path;
-        var viewer = viewers.GetValueOrDefault(MineGrid);
-        var horizontal = viewer?.HorizontalOffset ?? 0;
-        var vertical = viewer?.VerticalOffset ?? 0;
+        var horizontal = MineGrid.Viewer?.HorizontalOffset ?? 0;
+        var vertical = MineGrid.Viewer?.VerticalOffset ?? 0;
         // A completed disk write must be reflected in the window even if cancellation arrives during refresh.
         files = files.With(changed, await Task.Run(() => new WorkbookFile(path)));
         await ReloadComparison(preferredSheet, CancellationToken.None);
-        if (current?.Match.Name == preferredSheet && viewer is not null)
+        if (current?.Match.Name == preferredSheet)
         {
-            viewer.ScrollToHorizontalOffset(horizontal);
-            viewer.ScrollToVerticalOffset(vertical);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                MineGrid.Viewer?.ScrollToHorizontalOffset(horizontal);
+                MineGrid.Viewer?.ScrollToVerticalOffset(vertical);
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
         }
         StatusText.Text = status;
     }
@@ -249,12 +250,12 @@ public partial class MainWindow
             if (direction < 0 && index == 0) index = targets.Count;
         }
         var (item, target) = targets[(index + direction + targets.Count) % targets.Count];
+        if (useConflicts && CurrentFilter != Filter.All && CurrentFilter != Filter.Conflicts)
+            RowFilter.SelectedIndex = (int)Filter.All;
         selectedTarget = target;
         selectedRow = target.Row == 0 && target.Column > 0 ? item.Alignment!.Rows.FirstOrDefault()?.Id ?? 0 : target.Row;
         selectedColumn = target.Column;
-        if (useConflicts && CurrentFilter != Filter.All && CurrentFilter != Filter.Conflicts)
-            RowFilter.SelectedIndex = (int)Filter.All;
-        RefreshSheetList(item);
+        RefreshSheetList(item, selectTarget: true);
         if (selectedRow == 0)
             StatusText.Text = target.Scope switch
             {

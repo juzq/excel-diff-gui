@@ -36,7 +36,6 @@
       <Setter Property="VerticalGridLinesBrush" Value="#E7EDF0"/>
       <Setter Property="AutoGenerateColumns" Value="False"/>
       <Setter Property="EnableRowVirtualization" Value="True"/>
-      <Setter Property="EnableColumnVirtualization" Value="True"/>
       <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
       <Setter Property="ScrollViewer.CanContentScroll" Value="True"/>
       <Setter Property="CanUserAddRows" Value="False"/>
@@ -58,6 +57,13 @@
       <Setter Property="BorderThickness" Value="0,0,1,1"/>
       <Setter Property="Padding" Value="7,0"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/>
+      <Setter Property="ContentTemplate">
+        <Setter.Value>
+          <DataTemplate>
+            <TextBlock Text="{Binding Text}" ToolTip="{Binding Tip}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+          </DataTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
   </Window.Resources>
   <Grid>
@@ -76,14 +82,10 @@
         <TextBlock Text="Excel 对比与合并" FontSize="23" FontWeight="SemiBold" Foreground="#F7FCFF" VerticalAlignment="Center"/>
       </DockPanel>
     </Border>
-    <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="18,7">
-      <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-        <StackPanel x:Name="RolesPanel" VerticalAlignment="Center"/>
-        <Button x:Name="CancelButton" Grid.Column="1" Click="OnCancelWork" Content="取消当前操作" Visibility="Collapsed" VerticalAlignment="Center"/>
-      </Grid>
+    <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+      <StackPanel x:Name="RolesPanel" Margin="18,7" VerticalAlignment="Center"/>
     </Border>
-    <Grid Grid.Row="2">
+    <Grid x:Name="ComparisonContent" Grid.Row="2">
       <Grid.ColumnDefinitions><ColumnDefinition Width="236"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
       <Border Background="#F5F8FA" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
         <DockPanel Margin="12,12,10,6">
@@ -131,11 +133,21 @@
         <Grid Grid.Row="2">
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="5"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-          <Border Background="#E0EEEF" Padding="9,6"><TextBlock x:Name="MineLabel" Text="左侧工作簿" FontWeight="SemiBold"/></Border>
-          <Border Grid.Column="2" Background="#DDEAF3" Padding="9,6"><TextBlock x:Name="TheirsLabel" Text="右侧工作簿" FontWeight="SemiBold"/></Border>
+          <Border Background="#E0EEEF" Padding="9,6">
+            <StackPanel>
+              <TextBlock x:Name="MinePathLabel" FontWeight="SemiBold" TextWrapping="Wrap"/>
+              <TextBlock x:Name="MineLabel" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+            </StackPanel>
+          </Border>
+          <Border Grid.Column="2" Background="#DDEAF3" Padding="9,6">
+            <StackPanel>
+              <TextBlock x:Name="TheirsPathLabel" FontWeight="SemiBold" TextWrapping="Wrap"/>
+              <TextBlock x:Name="TheirsLabel" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+            </StackPanel>
+          </Border>
           <GridSplitter Grid.RowSpan="2" Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#C8D6DE"/>
-          <DataGrid x:Name="MineGrid" Grid.Row="1" IsReadOnly="True" CurrentCellChanged="OnCurrentCell" PreviewMouseRightButtonUp="OnMergeMenu"/>
-          <DataGrid x:Name="TheirsGrid" Grid.Row="1" Grid.Column="2" IsReadOnly="True" CurrentCellChanged="OnCurrentCell" PreviewMouseRightButtonUp="OnMergeMenu"/>
+          <Grid x:Name="MineGridHost" Grid.Row="1"/>
+          <Grid x:Name="TheirsGridHost" Grid.Row="1" Grid.Column="2"/>
           <Border x:Name="StartPanel" Grid.RowSpan="2" Grid.ColumnSpan="3" Background="#FFFFFF">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24">
               <TextBlock Text="选择要比较的工作簿" FontSize="25" FontWeight="SemiBold" HorizontalAlignment="Center"/>
@@ -152,5 +164,24 @@
         <TextBlock x:Name="StatusText" Foreground="{StaticResource Muted}" Text="就绪" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Border>
+    <Grid x:Name="LoadingOverlay" Grid.RowSpan="4" Panel.ZIndex="1" Background="#F3F6F8" Visibility="Collapsed">
+      <Border HorizontalAlignment="Center" VerticalAlignment="Center" Width="240" Padding="24"
+              Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8">
+        <StackPanel>
+          <TextBlock Text="加载中" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+          <ProgressBar x:Name="LoadingProgress" Height="6" Margin="0,16,0,0" Maximum="100"
+                       Foreground="{StaticResource Accent}" AutomationProperties.Name="工作簿比较进度">
+            <ProgressBar.Template>
+              <ControlTemplate TargetType="{x:Type ProgressBar}">
+                <Grid ClipToBounds="True">
+                  <Border x:Name="PART_Track" Background="#DDE9E9" CornerRadius="3"/>
+                  <Border x:Name="PART_Indicator" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}" CornerRadius="3"/>
+                </Grid>
+              </ControlTemplate>
+            </ProgressBar.Template>
+          </ProgressBar>
+        </StackPanel>
+      </Border>
+    </Grid>
   </Grid>
 </Window>

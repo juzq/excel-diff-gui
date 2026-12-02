@@ -1,7 +1,5 @@
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Data;
-using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using ExcelDiff.Core;
@@ -10,13 +8,21 @@ namespace ExcelDiff.App;
 
 public partial class MainWindow
 {
+    // Keep a bounded set of columns realized to avoid rebinding cells during horizontal scrolling.
+    private const int NonVirtualizedDataColumnLimit = 32;
+
     private bool syncingCells;
     private bool syncingScroll;
     private int selectedRow;
     private int selectedColumn;
     private ChangeTarget? selectedTarget;
-    private SheetAlignment? displayedAlignment;
-    private readonly Dictionary<DataGrid, ScrollViewer> viewers = [];
+    private const int SheetGridCacheSize = 3;
+    private const int CachedRowLimit = 100_000;
+    private readonly List<SheetGrids> sheetGrids = [];
+    private readonly SheetGrids emptyGrids;
+    private SheetGrids? displayedGrids;
+    private ComparisonGrid MineGrid => displayedGrids!.Mine;
+    private ComparisonGrid TheirsGrid => displayedGrids!.Theirs;
 
     private enum Filter { All, Content, Order, Key, Conflicts }
     private Filter CurrentFilter => (Filter)Math.Max(0, RowFilter.SelectedIndex);
@@ -29,72 +35,60 @@ public partial class MainWindow
         selectedTarget = null;
     }
 
-    private void RenderTable()
+    private void RenderTable(bool selectTarget = false)
     {
-        if (MineGrid is null || syncingCells) return;
-        var alignment = current?.Alignment;
+        if (displayedGrids is null || syncingCells) return;
+        var comparison = current?.Comparison;
         var result = current is null ? null : threeWayReview?.Get(current.Match);
-        MineLabel.Text = $"{MineRole}  ·  {alignment?.Data.Mine?.Name ?? (files.Mine is null ? "工作簿" : "缺少此工作表")}";
-        TheirsLabel.Text = $"{TheirRole}  ·  {alignment?.Data.Theirs?.Name ?? (files.Theirs is null ? "工作簿" : "缺少此工作表")}";
-        var anchor = alignment?.Key;
-        MatchSummary.Text = alignment is null ? "" : anchor is null ? "按 Excel 行号" :
-            "主键  " + string.Join(" + ", anchor.Columns.Select(id => alignment.ColumnsById[id].Label));
-        if (anchor is { Unique: false })
-            MatchSummary.Text += $"  ·  {alignment!.Rows.Count(row => row.Issue is not null)} 行待核对";
-        CompareBar.IsEnabled = work is null && alignment is not null;
+        var filter = CurrentFilter;
+        var grids = comparison is null ? emptyGrids : GetSheetGrids(comparison.Alignment);
+        var switchGrids = displayedGrids != grids;
+        var rebuildRows = grids.Filter != filter || !ReferenceEquals(grids.Result, result);
+        if (!switchGrids && !rebuildRows && !selectTarget) return;
 
         syncingCells = true;
         syncingScroll = true;
         try
         {
-            var rebuild = displayedAlignment != alignment;
-            var rows = alignment?.Rows.Where(row => Visible(row, alignment, result)).ToList() ?? [];
-            if (rebuild)
+            if (switchGrids || rebuildRows)
+            {
+                var alignment = comparison?.Alignment;
+                MineLabel.Text = alignment?.Data.Mine?.Name ?? (files.Mine is null ? "" : "缺少此工作表");
+                TheirsLabel.Text = alignment?.Data.Theirs?.Name ?? (files.Theirs is null ? "" : "缺少此工作表");
+                var anchor = alignment?.Key;
+                MatchSummary.Text = alignment is null ? "" : anchor is null ? "按 Excel 行号" :
+                    "主键  " + string.Join(" + ", anchor.Columns.Select(id => alignment.ColumnsById[id].Label));
+                if (anchor is { Unique: false })
+                    MatchSummary.Text += $"  ·  {comparison!.KeyIssueCount} 行待核对";
+                CompareBar.IsEnabled = work is null && alignment is not null;
+
+                if (rebuildRows && comparison is not null)
+                {
+                    var rows = VisibleRows(comparison, result, filter);
+                    grids.Mine.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Mine, result)).ToArray();
+                    grids.Theirs.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Theirs, result)).ToArray();
+                    if (selectedRow != 0 && rows.All(row => row.Id != selectedRow))
+                    {
+                        selectedRow = 0;
+                        selectedColumn = 0;
+                    }
+                }
+
+                grids.Filter = filter;
+                grids.Result = result;
+                ShowSheetGrids(grids);
+            }
+
+            if (selectedRow == 0 && (selectTarget || switchGrids))
             {
                 foreach (var grid in Grids)
                 {
-                    grid.Columns.Clear();
-                    grid.ItemsSource = null;
-                }
-                displayedAlignment = alignment;
-            }
-            if (alignment is null)
-            {
-                foreach (var grid in Grids) grid.ItemsSource = null;
-                return;
-            }
-
-            SetGrid(MineGrid, Side.Mine);
-            SetGrid(TheirsGrid, Side.Theirs);
-            if (selectedRow != 0 && rows.All(row => row.Id != selectedRow))
-            {
-                selectedRow = 0;
-                selectedColumn = 0;
-            }
-            SelectGridCells(scroll: selectedRow > 0, focus: null);
-
-            void SetGrid(DataGrid grid, Side side)
-            {
-                grid.ItemsSource = rows.Select(row => new GridRow(alignment, row, side, result)).ToArray();
-                if (grid.Columns.Count == 0)
-                {
-                    grid.Columns.Add(new DataGridTextColumn
-                    {
-                        Header = new TextBlock { Text = "行号", ToolTip = "右键合并整张工作表" },
-                        Width = new(58), IsReadOnly = true,
-                        Binding = new Binding(nameof(GridRow.Number)) { Mode = BindingMode.OneWay },
-                        ElementStyle = RowNumberStyle
-                    });
-                    foreach (var column in alignment.Columns)
-                        grid.Columns.Add(CreateColumn(column));
-                    grid.FrozenColumnCount = 1;
-                }
-                for (var index = 0; index < alignment.Columns.Count; index++)
-                {
-                    var column = alignment.Columns[index];
-                    grid.Columns[index + 1].Header = Header(column.Positions[side], column.Labels[side], column.Label);
+                    grid.CurrentCell = default;
+                    grid.SelectedCells.Clear();
                 }
             }
+            else
+                SelectGridCells(scroll: selectedRow > 0, focus: null);
         }
         finally
         {
@@ -105,27 +99,114 @@ public partial class MainWindow
         }
     }
 
-    private static TextBlock Header(int position, string label, string matchedLabel)
+    private SheetGrids GetSheetGrids(SheetAlignment alignment)
     {
-        var address = position == 0 ? "—" : Address.Letters(position);
-        var full = string.IsNullOrEmpty(label) ? matchedLabel : label;
-        return new TextBlock
-        {
-            Text = full.Length == 0 ? address : address + "  " + full,
-            ToolTip = $"{address}  {full}".TrimEnd() + " · 右键合并该列", TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = VerticalAlignment.Center
-        };
+        var index = sheetGrids.FindIndex(grids => grids.Alignment == alignment);
+        var grids = index >= 0 ? sheetGrids[index] : CreateSheetGrids(alignment);
+        if (index >= 0) sheetGrids.RemoveAt(index);
+        sheetGrids.Add(grids);
+        return grids;
     }
 
-    private bool Visible(RowMatch row, SheetAlignment sheet, ResultSheet? result) => CurrentFilter switch
+    private SheetGrids CreateSheetGrids(SheetAlignment? alignment)
     {
-        Filter.Content => sheet.RowChanged(row, Side.Mine, Side.Theirs) || row.Issue is not null ||
-            result?.Conflicts.Keys.Any(target => target.Row == row.Id) == true,
-        Filter.Order => sheet.Moved.Contains(row.Id),
-        Filter.Key => row.Issue is not null,
-        Filter.Conflicts => result?.Conflicts.Keys.Any(target => target.Row == row.Id) == true,
-        _ => true
-    };
+        var style = (Style)FindResource(typeof(DataGrid));
+        return new(alignment, CreateGrid(Side.Mine), CreateGrid(Side.Theirs));
+
+        ComparisonGrid CreateGrid(Side side)
+        {
+            var grid = new ComparisonGrid { Style = style, IsReadOnly = true };
+            if (alignment is not null) SetColumns(grid, alignment.Columns, side);
+            grid.Loaded += OnGridLoaded;
+            grid.CurrentCellChanged += OnCurrentCell;
+            grid.PreviewMouseRightButtonUp += OnMergeMenu;
+            return grid;
+        }
+    }
+
+    private void ShowSheetGrids(SheetGrids grids)
+    {
+        if (displayedGrids == grids) return;
+        if (displayedGrids is { } previous)
+            previous.Mine.Visibility = previous.Theirs.Visibility = Visibility.Collapsed;
+        displayedGrids = grids;
+        if (grids.Mine.Parent is null)
+        {
+            MineGridHost.Children.Add(grids.Mine);
+            TheirsGridHost.Children.Add(grids.Theirs);
+        }
+        grids.Mine.Visibility = grids.Theirs.Visibility = Visibility.Visible;
+
+        while (sheetGrids.Count > SheetGridCacheSize ||
+               sheetGrids.Where(item => item != grids).Sum(item => item.Alignment!.Rows.Count) > CachedRowLimit)
+        {
+            var oldest = sheetGrids[0];
+            sheetGrids.RemoveAt(0);
+            MineGridHost.Children.Remove(oldest.Mine);
+            TheirsGridHost.Children.Remove(oldest.Theirs);
+        }
+    }
+
+    private void ClearSheetGrids()
+    {
+        ShowSheetGrids(emptyGrids);
+        foreach (var grids in sheetGrids)
+        {
+            MineGridHost.Children.Remove(grids.Mine);
+            TheirsGridHost.Children.Remove(grids.Theirs);
+        }
+        sheetGrids.Clear();
+        emptyGrids.Filter = null;
+    }
+
+    private static IReadOnlyList<RowMatch> VisibleRows(SheetComparison comparison, ResultSheet? result, Filter filter)
+    {
+        var alignment = comparison.Alignment;
+        if (filter == Filter.All) return alignment.Rows;
+
+        var conflictRows = filter is Filter.Content or Filter.Conflicts
+            ? result?.Conflicts.Keys.Select(target => target.Row).ToHashSet() : null;
+        return alignment.Rows.Where(row => filter switch
+        {
+            Filter.Content => comparison.ChangedRows.Contains(row.Id) || row.Issue is not null ||
+                conflictRows?.Contains(row.Id) == true,
+            Filter.Order => alignment.Moved.Contains(row.Id),
+            Filter.Key => row.Issue is not null,
+            Filter.Conflicts => conflictRows?.Contains(row.Id) == true,
+            _ => true
+        }).ToArray();
+    }
+
+    private static void SetColumns(DataGrid grid, IReadOnlyList<ColumnMatch> columns, Side side)
+    {
+        grid.EnableColumnVirtualization = columns.Count > NonVirtualizedDataColumnLimit;
+        grid.Columns.Add(new ComparisonColumn(-1)
+        {
+            Header = new GridColumnHeader("行号", "右键合并整张工作表"),
+            Width = new(58),
+            IsReadOnly = true,
+            ElementStyle = RowNumberStyle
+        });
+        for (var index = 0; index < columns.Count; index++)
+        {
+            var column = columns[index];
+            var matchedLabel = column.Label;
+            var position = column.Positions[side];
+            var address = position == 0 ? "—" : Address.Letters(position);
+            var label = column.Labels[side];
+            var title = label.Length == 0 ? matchedLabel : label;
+            grid.Columns.Add(new ComparisonColumn(index)
+            {
+                Header = new GridColumnHeader(title.Length == 0 ? address : address + "  " + title,
+                    $"{address}  {title}".TrimEnd() + " · 右键合并该列"),
+                MinWidth = 64,
+                Width = new(Math.Clamp(matchedLabel.Length * 7 + 24, 118, 245)),
+                ElementStyle = CellTextStyle,
+                CellStyle = SelectedCellStyle
+            });
+        }
+        grid.FrozenColumnCount = 1;
+    }
 
     private static readonly Style RowNumberStyle = new(typeof(TextBlock))
     {
@@ -134,32 +215,88 @@ public partial class MainWindow
             new Setter(TextBlock.MarginProperty, new Thickness(6, 0, 4, 0)),
             new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center),
             new Setter(TextBlock.FontFamilyProperty, new FontFamily("Consolas, Microsoft YaHei UI")),
-            new Setter(TextBlock.ForegroundProperty, Brush("#536977")),
-            new Setter(TextBlock.ToolTipProperty, new Binding(nameof(GridRow.RowTip)))
+            new Setter(TextBlock.ForegroundProperty, Brush("#536977"))
         }
     };
 
-    private static DataGridTextColumn CreateColumn(ColumnMatch column)
+    private static readonly Style CellTextStyle = new(typeof(TextBlock))
     {
-        var path = $"[{column.Id}]";
-        var content = new Style(typeof(TextBlock));
-        content.Setters.Add(new Setter(TextBlock.MarginProperty, new Thickness(6, 0, 5, 0)));
-        content.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
-        content.Setters.Add(new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center));
-        content.Setters.Add(new Setter(FrameworkElement.ToolTipProperty, new Binding(path + ".Tip")));
-        var cell = new Style(typeof(DataGridCell));
-        cell.Setters.Add(new Setter(BackgroundProperty, new Binding(path + ".Background")));
-        var highlight = new Trigger { Property = DataGridCell.IsSelectedProperty, Value = true };
-        highlight.Setters.Add(new Setter(BorderBrushProperty, Brush("#00685E")));
-        highlight.Setters.Add(new Setter(BorderThicknessProperty, new Thickness(2)));
-        highlight.Setters.Add(new Setter(DataGridCell.ForegroundProperty, Brush("#173A3A")));
-        cell.Triggers.Add(highlight);
-        return new()
+        Setters =
         {
-            MinWidth = 64, Width = new(Math.Clamp(column.Label.Length * 7 + 24, 118, 245)),
-            Binding = new Binding(path + ".Text") { Mode = BindingMode.OneWay },
-            ElementStyle = content, CellStyle = cell
-        };
+            new Setter(TextBlock.MarginProperty, new Thickness(6, 0, 5, 0)),
+            new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis),
+            new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center)
+        }
+    };
+
+    private static readonly Style SelectedCellStyle = new(typeof(DataGridCell))
+    {
+        Triggers =
+        {
+            new Trigger
+            {
+                Property = DataGridCell.IsSelectedProperty,
+                Value = true,
+                Setters =
+                {
+                    new Setter(BorderBrushProperty, Brush("#00685E")),
+                    new Setter(BorderThicknessProperty, new Thickness(2)),
+                    new Setter(DataGridCell.ForegroundProperty, Brush("#173A3A"))
+                }
+            }
+        }
+    };
+
+    private sealed record GridColumnHeader(string Text, string Tip);
+
+    private sealed class ComparisonColumn(int columnIndex) : DataGridTextColumn
+    {
+        protected override FrameworkElement GenerateElement(DataGridCell cell, object dataItem) =>
+            new ComparisonCellText(cell, columnIndex, dataItem) { Style = ElementStyle };
+    }
+
+    private sealed class ComparisonCellText : TextBlock
+    {
+        private readonly DataGridCell cell;
+        private readonly int columnIndex;
+
+        public ComparisonCellText(DataGridCell cell, int columnIndex, object dataItem)
+        {
+            this.cell = cell;
+            this.columnIndex = columnIndex;
+            DataContextChanged += OnDataContextChanged;
+            UpdateContent(dataItem);
+        }
+
+        private void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            // A recycled cell can disconnect its old text element after preparing new content.
+            if (ReferenceEquals(cell.Content, this)) UpdateContent(e.NewValue);
+        }
+
+        private void UpdateContent(object? item)
+        {
+            var row = item as GridRow;
+            if (columnIndex < 0)
+            {
+                Text = row?.Number ?? "";
+                ToolTip = row?.RowTip;
+                cell.ClearValue(DataGridCell.BackgroundProperty);
+            }
+            else if (row is not null && columnIndex < row.Alignment.Columns.Count)
+            {
+                var display = row.GetCell(columnIndex);
+                Text = display.Text;
+                ToolTip = display.Tip;
+                cell.Background = display.Background;
+            }
+            else
+            {
+                Text = "";
+                ToolTip = null;
+                cell.ClearValue(DataGridCell.BackgroundProperty);
+            }
+        }
     }
 
     private void OnFilter(object sender, SelectionChangedEventArgs e)
@@ -170,7 +307,7 @@ public partial class MainWindow
     private void OnCurrentCell(object? sender, EventArgs e)
     {
         if (syncingCells || work is not null || sender is not DataGrid grid ||
-            grid.CurrentCell.Item is not GridRow row || grid.CurrentCell.Column is not { } column) return;
+            (grid != MineGrid && grid != TheirsGrid) || grid.CurrentCell.Item is not GridRow row || grid.CurrentCell.Column is not { } column) return;
         selectedRow = row.Row.Id;
         selectedColumn = column.DisplayIndex == 0 ? 0 : row.Alignment.Columns[column.DisplayIndex - 1].Id;
         selectedTarget = null;
@@ -189,8 +326,9 @@ public partial class MainWindow
                 grid.ItemsSource is not GridRow[] items) continue;
             var row = Array.Find(items, item => item.Row.Id == selectedRow);
             if (row is null) continue;
-            var match = displayedAlignment?.ColumnsById.GetValueOrDefault(selectedColumn);
-            var index = match is null ? 0 : displayedAlignment!.Columns.ToList().IndexOf(match) + 1;
+            var alignment = displayedGrids!.Alignment;
+            var match = alignment?.ColumnsById.GetValueOrDefault(selectedColumn);
+            var index = match is null ? 0 : alignment!.Columns.ToList().IndexOf(match) + 1;
             var column = grid.Columns[index];
             if (scroll) grid.ScrollIntoView(row, column);
             var cell = new DataGridCellInfo(row, column);
@@ -261,34 +399,47 @@ public partial class MainWindow
     private void UpdateStatus()
     {
         StatusText.ToolTip = null;
-        if (current?.Alignment is not { } alignment)
+        if (current?.Comparison is not { } comparison)
         {
             StatusText.Text = sheets.Count == 0 ? "就绪" : "没有符合筛选条件的工作表";
             return;
         }
-        var content = alignment.Rows.Count(row => !row.IsHeader && alignment.RowChanged(row, Side.Mine, Side.Theirs));
         var count = MineGrid.Items.Count;
         var result = threeWayReview?.Get(current.Match);
-        StatusText.Text = $"{current.Label}  ·  显示 {count} 行  ·  内容变化 {content}  ·  顺序变化 {alignment.Moved.Count}" +
+        StatusText.Text = $"{current.Label}  ·  显示 {count} 行  ·  内容变化 {comparison.ChangedDataRowCount}  ·  顺序变化 {comparison.Alignment.Moved.Count}" +
             (result is null ? "" : $"  ·  当前表待解决 {result.Conflicts.Count}");
     }
 
     private void OnGridLoaded(object sender, RoutedEventArgs e)
     {
-        if (sender is not DataGrid grid || FindViewer(grid) is not { } scroll || !viewers.TryAdd(grid, scroll)) return;
+        if (sender is not ComparisonGrid grid || grid.Viewer is not null || FindViewer(grid) is not { } scroll) return;
+        grid.Viewer = scroll;
         scroll.ScrollChanged += (_, change) =>
         {
             if (syncingScroll || syncingCells || change.OriginalSource != scroll ||
                 change.HorizontalChange == 0 && change.VerticalChange == 0) return;
+            var other = grid == MineGrid ? TheirsGrid : grid == TheirsGrid ? MineGrid : null;
+            if (other is not { IsVisible: true, Viewer: { } viewer }) return;
+
             syncingScroll = true;
-            foreach (var (other, viewer) in viewers)
-            {
-                if (other == grid || !other.IsVisible) continue;
-                if (change.HorizontalChange != 0) viewer.ScrollToHorizontalOffset(scroll.HorizontalOffset);
-                if (change.VerticalChange != 0) viewer.ScrollToVerticalOffset(scroll.VerticalOffset);
-            }
+            if (change.HorizontalChange != 0) viewer.ScrollToHorizontalOffset(scroll.HorizontalOffset);
+            if (change.VerticalChange != 0) viewer.ScrollToVerticalOffset(scroll.VerticalOffset);
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => syncingScroll = false));
         };
+    }
+
+    private sealed class ComparisonGrid : DataGrid
+    {
+        public ScrollViewer? Viewer { get; set; }
+    }
+
+    private sealed class SheetGrids(SheetAlignment? alignment, ComparisonGrid mine, ComparisonGrid theirs)
+    {
+        public SheetAlignment? Alignment { get; } = alignment;
+        public ComparisonGrid Mine { get; } = mine;
+        public ComparisonGrid Theirs { get; } = theirs;
+        public Filter? Filter { get; set; }
+        public ResultSheet? Result { get; set; }
     }
 
     private static ScrollViewer? FindViewer(DependencyObject root)
@@ -317,26 +468,25 @@ public partial class MainWindow
         public string RowTip => (row.Issue is null ? "" : row.Issue + " · ") +
             $"原版 {Position(row.Positions.Base)} / 左侧 {Position(row.Positions.Mine)} / 右侧 {Position(row.Positions.Theirs)} · 右键合并该行";
 
-        public GridCell this[int columnId]
+        public GridCell GetCell(int columnIndex)
         {
-            get
-            {
-                var column = alignment.ColumnsById[columnId];
-                var changed = alignment.Value(Side.Mine, row, column) != alignment.Value(Side.Theirs, row, column);
-                var conflict = result?.Conflicts.ContainsKey(new(ChangeScope.Cell, row.Id, columnId)) == true ||
-                    result?.Conflicts.ContainsKey(new(ChangeScope.Row, row.Id)) == true ||
-                    result?.Conflicts.ContainsKey(new(ChangeScope.Column, Column: columnId)) == true;
-                var rowIndex = row.Positions[side];
-                var colIndex = column.Positions[side];
-                var other = side == Side.Mine ? Side.Theirs : Side.Mine;
-                var value = alignment.Value(side, row, column);
-                if (rowIndex == 0 || colIndex == 0)
-                    return new("", "此版本缺少对应的行或列", conflict ? Conflict : row.Issue is null ? Missing : Invalid);
-                var background = conflict ? Conflict : row.Issue is not null ? Invalid :
-                    row.Positions[other] == 0 || column.Positions[other] == 0 ? side == Side.Mine ? Delete : Insert :
-                    changed ? Change : row.IsHeader ? HeaderColor : null;
-                return new(value.Display, $"{new Address(rowIndex, colIndex)}  ·  {DescribeValue(value)}", background);
-            }
+            var column = alignment.Columns[columnIndex];
+            var conflict = result?.Conflicts.ContainsKey(new(ChangeScope.Cell, row.Id, column.Id)) == true ||
+                result?.Conflicts.ContainsKey(new(ChangeScope.Row, row.Id)) == true ||
+                result?.Conflicts.ContainsKey(new(ChangeScope.Column, Column: column.Id)) == true;
+            var rowIndex = row.Positions[side];
+            var colIndex = column.Positions[side];
+            if (rowIndex == 0 || colIndex == 0)
+                return new("", "此版本缺少对应的行或列", conflict ? Conflict : row.Issue is null ? Missing : Invalid);
+
+            var mine = alignment.Value(Side.Mine, row, column);
+            var theirs = alignment.Value(Side.Theirs, row, column);
+            var value = side == Side.Mine ? mine : theirs;
+            var other = side == Side.Mine ? Side.Theirs : Side.Mine;
+            var background = conflict ? Conflict : row.Issue is not null ? Invalid :
+                row.Positions[other] == 0 || column.Positions[other] == 0 ? side == Side.Mine ? Delete : Insert :
+                mine != theirs ? Change : row.IsHeader ? HeaderColor : null;
+            return new(value.Display, $"{new Address(rowIndex, colIndex)}  ·  {DescribeValue(value)}", background);
         }
     }
 

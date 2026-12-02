@@ -70,13 +70,19 @@ public sealed class SheetAlignment
         (column.Positions[from] > 0) != (column.Positions[to] > 0) ||
         Rows.Any(row => Value(from, row, column) != Value(to, row, column));
 
-    public bool RowChanged(RowMatch row, Side from, Side to) =>
-        (row.Positions[from] > 0) != (row.Positions[to] > 0) ||
-        Columns.Any(column => Value(from, row, column) != Value(to, row, column));
+    public bool RowChanged(RowMatch row, Side from, Side to)
+    {
+        if ((row.Positions[from] > 0) != (row.Positions[to] > 0)) return true;
+        foreach (var column in Columns)
+            if (Value(from, row, column) != Value(to, row, column)) return true;
+        return false;
+    }
 
-    public bool ContentChanged(Side from, Side to) => Data[from]?.Name != Data[to]?.Name ||
-        Columns.Any(column => (column.Positions[from] > 0) != (column.Positions[to] > 0)) ||
-        Rows.Any(row => RowChanged(row, from, to));
+    public bool SheetStructureChanged(Side from, Side to) => Data[from]?.Name != Data[to]?.Name ||
+        Columns.Any(column => (column.Positions[from] > 0) != (column.Positions[to] > 0));
+
+    public bool ContentChanged(Side from, Side to) =>
+        SheetStructureChanged(from, to) || Rows.Any(row => RowChanged(row, from, to));
 
     public IReadOnlySet<int> MovedRows(Side from, Side to)
     {

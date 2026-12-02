@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 using ExcelDiff.Core;
 using ExcelDiff.OpenXml;
 using Microsoft.Win32;
@@ -30,9 +31,9 @@ public partial class MainWindow : Window
     {
         this.arguments = arguments;
         InitializeComponent();
+        emptyGrids = CreateSheetGrids(null);
+        ShowSheetGrids(emptyGrids);
         RenderRoles();
-        MineGrid.Loaded += OnGridLoaded;
-        TheirsGrid.Loaded += OnGridLoaded;
     }
 
     public int ExitCode { get; private set; }
@@ -91,24 +92,92 @@ public partial class MainWindow : Window
     {
         await Busy("正在读取工作簿目录…", async token =>
         {
-            var opened = await Task.Run(() =>
+            LoadingProgress.Value = 0;
+            ComparisonContent.Visibility = Visibility.Hidden;
+            LoadingOverlay.Visibility = Visibility.Visible;
+
+            var progressTarget = 0d;
+            var progressDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var progressTimer = new DispatcherTimer(DispatcherPriority.Background)
             {
-                request.Validate();
-                var mine = new WorkbookFile(request.Mine, token);
-                var theirs = new WorkbookFile(request.Theirs, token);
-                var original = request.Base is { } originalPath ? new WorkbookFile(originalPath, token) : null;
-                var target = request.Output is { } path ? SaveTarget.Capture(path) : null;
-                return (Files: new BySide<WorkbookFile?>(original, mine, theirs), Target: target);
-            }, token);
-            history.Dispose();
-            history = new();
-            files = opened.Files;
-            svnTarget = opened.Target;
-            mineInputPath = files.Mine!.Path;
-            ExitCode = externalMerge ? 1 : 0;
-            ChangedSheets.IsChecked = true;
-            RowFilter.SelectedIndex = 0;
-            await ReloadComparison(null, token);
+                Interval = TimeSpan.FromMilliseconds(16)
+            };
+            progressTimer.Tick += (_, _) =>
+            {
+                LoadingProgress.Value = Math.Min(progressTarget, LoadingProgress.Value + 5);
+                if (LoadingProgress.Value < progressTarget) return;
+                progressTimer.Stop();
+                if (progressTarget == LoadingProgress.Maximum) progressDone.TrySetResult();
+            };
+
+            void AdvanceProgress(double target)
+            {
+                progressTarget = target;
+                progressTimer.Start();
+            }
+
+            try
+            {
+                await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
+                IProgress<int> progress = new Progress<int>(percent =>
+                {
+                    if (!token.IsCancellationRequested && percent > progressTarget)
+                        AdvanceProgress(percent);
+                });
+                var opened = await Task.Run(() =>
+                {
+                    request.Validate();
+                    var mine = new WorkbookFile(request.Mine, token);
+                    var theirs = new WorkbookFile(request.Theirs, token);
+                    var original = request.Base is { } basePath ? new WorkbookFile(basePath, token) : null;
+                    var target = request.Output is { } path ? SaveTarget.Capture(path) : null;
+                    var sources = new BySide<WorkbookFile?>(original, mine, theirs);
+                    var review = original is null ? null : new MergeSession(Side.Mine, true);
+                    var matches = preferences.MatchSheets(sources);
+                    var compared = new List<SheetItem>(matches.Count);
+                    var lastPercent = 0;
+                    foreach (var match in matches)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var comparison = CreateComparison(sources, match, token);
+                        var item = new SheetItem(match);
+                        item.SetComparison(comparison, review?.Register(comparison.Alignment));
+                        compared.Add(item);
+                        var percent = (int)(99d * compared.Count / matches.Count);
+                        if (percent > lastPercent)
+                        {
+                            progress.Report(percent);
+                            lastPercent = percent;
+                        }
+                    }
+                    return (Files: sources, Target: target, Sheets: compared, Review: review);
+                }, token);
+
+                token.ThrowIfCancellationRequested();
+                AdvanceProgress(LoadingProgress.Maximum);
+                await progressDone.Task.WaitAsync(token);
+                // Let WPF render 100% before replacing the loading overlay.
+                await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
+                token.ThrowIfCancellationRequested();
+                history.Dispose();
+                history = new();
+                files = opened.Files;
+                svnTarget = opened.Target;
+                sheets = opened.Sheets;
+                threeWayReview = opened.Review;
+                mineInputPath = files.Mine!.Path;
+                ExitCode = externalMerge ? 1 : 0;
+                current = null;
+                ChangedSheets.IsChecked = true;
+                RowFilter.SelectedIndex = 0;
+                ShowComparison(null);
+            }
+            finally
+            {
+                progressTimer.Stop();
+                LoadingOverlay.Visibility = Visibility.Collapsed;
+                ComparisonContent.Visibility = Visibility.Visible;
+            }
         }, startup: arguments.Length > 0 && files.Mine is null);
     }
 
@@ -116,12 +185,18 @@ public partial class MainWindow : Window
     {
         threeWayReview = ThreeWay ? new(Side.Mine, true) : null;
         sheets = preferences.MatchSheets(files).Select(match => new SheetItem(match)).ToList();
+        ShowComparison(preferredSheet);
+        await LoadAll(token);
+    }
+
+    private void ShowComparison(string? preferredSheet)
+    {
+        ClearSheetGrids();
         StartPanel.Visibility = sheets.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         ResetSelection();
         RenderRoles();
         UpdateButtons();
         RefreshSheetList(sheets.FirstOrDefault(item => item.Match.Name == preferredSheet));
-        await LoadAll(token);
     }
 
     private async void OnSheetChanged(object sender, SelectionChangedEventArgs e)
@@ -134,23 +209,30 @@ public partial class MainWindow : Window
             threeWayReview?.Register(next.Alignment);
             RenderTable();
         }
-        else await Busy("正在比较工作表…", token => LoadSheet(next, token));
+        else await Busy("正在比较工作表…", async token =>
+        {
+            await LoadSheet(next, token);
+            RefreshSheetList(next);
+        });
     }
 
     private async Task LoadSheet(SheetItem item, CancellationToken token)
     {
-        if (item.Alignment is null)
-            item.Alignment = await Task.Run(() => CreateAlignment(item.Match, token), token);
-        item.Update(threeWayReview?.Register(item.Alignment));
-        if (item == current) RenderTable();
+        var comparison = item.Comparison ?? await Task.Run(() => CreateComparison(files, item.Match, token), token);
+        item.SetComparison(comparison, threeWayReview?.Register(comparison.Alignment));
     }
 
-    private SheetAlignment CreateAlignment(SheetMatch match, CancellationToken token)
+    private SheetComparison CreateComparison(BySide<WorkbookFile?> sources, SheetMatch match, CancellationToken token)
     {
-        var rules = preferences.Get(files, match, token);
-        try { return new(match, rules, token); }
-        catch (ArgumentException) when (rules is not null) { return new(match, null, token); }
+        var rules = preferences.Get(sources, match, token);
+        SheetAlignment alignment;
+        try { alignment = new(match, rules, token); }
+        catch (ArgumentException) when (rules is not null) { alignment = new(match, null, token); }
+        return new(alignment, token);
     }
+
+    private bool NeedsComparison(SheetItem item) =>
+        item.Comparison is null || threeWayReview is not null && threeWayReview.Get(item.Match) is null;
 
     private async Task LoadAll(CancellationToken token)
     {
@@ -158,36 +240,44 @@ public partial class MainWindow : Window
         {
             token.ThrowIfCancellationRequested();
             var item = sheets[index];
+            if (!NeedsComparison(item)) continue;
             StatusText.Text = $"正在比较工作表 {index + 1}/{sheets.Count}  ·  {item.Label}";
-            if (item.Alignment is null || threeWayReview is not null && threeWayReview.Get(item.Match) is null)
-                await LoadSheet(item, token);
+            await LoadSheet(item, token);
+            if (item == current && (ChangedSheets.IsChecked != true || item.Status != "相同"))
+                RenderTable();
         }
         UpdateButtons();
         RefreshSheetList(current);
         UpdateStatus();
     }
 
-    private void RefreshSheetList(SheetItem? selected)
+    private void RefreshSheetList(SheetItem? selected, bool selectTarget = false)
     {
+        var visible = sheets.Where(item => ChangedSheets.IsChecked != true || item.Status != "相同").ToArray();
+        var next = visible.Contains(selected) ? selected : visible.FirstOrDefault();
+        var listChanged = SheetList.ItemsSource is not SheetItem[] previous || !previous.SequenceEqual(visible);
+        var selectionChanged = next != current;
+        if (selectionChanged && !selectTarget) ResetSelection();
+        current = next;
+
         selectingSheet = true;
         try
         {
-            var visible = sheets.Where(item => ChangedSheets.IsChecked != true || item.Status != "相同").ToArray();
-            SheetList.ItemsSource = visible;
-            current = visible.Contains(selected) ? selected : visible.FirstOrDefault();
-            SheetList.SelectedItem = current;
-            if (current is not null) SheetList.ScrollIntoView(current);
+            if (listChanged) SheetList.ItemsSource = visible;
+            if (SheetList.SelectedItem != current) SheetList.SelectedItem = current;
+            if (current is not null && (listChanged || selectionChanged)) SheetList.ScrollIntoView(current);
         }
         finally { selectingSheet = false; }
-        RenderTable();
+        RenderTable(selectTarget);
     }
 
     private async void OnChangedSheets(object sender, RoutedEventArgs e)
     {
         if (work is not null) return;
-        if (ChangedSheets.IsChecked == true)
+        if (ChangedSheets.IsChecked == true && sheets.Any(NeedsComparison))
             await Busy("正在查找有变化的工作表…", LoadAll);
-        RefreshSheetList(current);
+        else
+            RefreshSheetList(current);
     }
 
     private async Task Busy(string message, Func<CancellationToken, Task> operation, bool startup = false)
@@ -195,7 +285,6 @@ public partial class MainWindow : Window
         if (work is not null) return;
         using var cancellation = new CancellationTokenSource();
         work = cancellation;
-        CancelButton.Visibility = Visibility.Visible;
         SheetList.IsEnabled = false;
         CompareBar.IsEnabled = false;
         ChangedSheets.IsEnabled = false;
@@ -217,7 +306,6 @@ public partial class MainWindow : Window
             work = null;
             if (!closed)
             {
-                CancelButton.Visibility = Visibility.Collapsed;
                 SheetList.IsEnabled = true;
                 ChangedSheets.IsEnabled = true;
                 SheetPairs.IsEnabled = sheets.Count > 1;
@@ -229,7 +317,12 @@ public partial class MainWindow : Window
 
     private void RenderRoles()
     {
+        MinePathLabel.Text = files.Mine is { } mine ? $"{MineRole}  {mine.Path}" : "";
+        TheirsPathLabel.Text = files.Theirs is { } theirs ? $"{TheirRole}  {theirs.Path}" : "";
+
         RolesPanel.Children.Clear();
+        RolesPanel.Visibility = files.Mine is null || files.Base is not null || svnTarget is not null
+            ? Visibility.Visible : Visibility.Collapsed;
         if (files.Mine is null)
         {
             RolesPanel.Children.Add(new TextBlock { Text = "打开 .xlsx 工作簿以查看工作表与单元格差异", Foreground = Brush("#536977") });
@@ -241,12 +334,10 @@ public partial class MainWindow : Window
             var label = new TextBlock { Text = role, Width = 96, FontWeight = FontWeights.SemiBold };
             DockPanel.SetDock(label, Dock.Left);
             row.Children.Add(label);
-            row.Children.Add(new TextBlock { Text = path, TextTrimming = TextTrimming.CharacterEllipsis });
+            row.Children.Add(new TextBlock { Text = path, TextWrapping = TextWrapping.Wrap });
             RolesPanel.Children.Add(row);
         }
         if (files.Base is { } original) Add("共同原版", original.Path);
-        Add(MineRole, files.Mine.Path);
-        Add(TheirRole, files.Theirs!.Path);
         if (svnTarget is { } target) Add("SVN 写回目标", target.Path);
     }
 
@@ -258,8 +349,6 @@ public partial class MainWindow : Window
         ConflictNext.IsEnabled = ConflictPrevious.IsEnabled =
             threeWayReview?.Results.Any(result => result.Conflicts.Count > 0) == true;
     }
-
-    private void OnCancelWork(object sender, RoutedEventArgs e) => work?.Cancel();
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
@@ -307,6 +396,31 @@ public partial class MainWindow : Window
         return brush;
     }
 
+    private sealed class SheetComparison
+    {
+        public SheetAlignment Alignment { get; }
+        public IReadOnlySet<int> ChangedRows { get; }
+        public int ChangedDataRowCount { get; }
+        public int KeyIssueCount { get; }
+        public bool HasContentChanges { get; }
+
+        public SheetComparison(SheetAlignment alignment, CancellationToken token)
+        {
+            Alignment = alignment;
+            var changedRows = new HashSet<int>();
+            foreach (var row in alignment.Rows)
+            {
+                token.ThrowIfCancellationRequested();
+                if (row.Issue is not null) KeyIssueCount++;
+                if (!alignment.RowChanged(row, Side.Mine, Side.Theirs)) continue;
+                changedRows.Add(row.Id);
+                if (!row.IsHeader) ChangedDataRowCount++;
+            }
+            ChangedRows = changedRows;
+            HasContentChanges = changedRows.Count > 0 || alignment.SheetStructureChanged(Side.Mine, Side.Theirs);
+        }
+    }
+
     private sealed class SheetItem(SheetMatch match) : INotifyPropertyChanged
     {
         private static readonly Brush Added = Brush("#00685E");
@@ -315,19 +429,22 @@ public partial class MainWindow : Window
         private static readonly Brush Neutral = Brush("#536977");
         public SheetMatch Match { get; } = match;
         public string Label => Match.Label;
-        public SheetAlignment? Alignment { get; set; }
+        public SheetComparison? Comparison { get; private set; }
+        public SheetAlignment? Alignment => Comparison?.Alignment;
         public string Status { get; private set; } = match.Sources.Mine is null ? "新增" :
             match.Sources.Theirs is null ? "删除" : "待比较";
         public Brush Accent => Status switch { "新增" => Added, "删除" => Deleted, "相同" or "待比较" => Neutral, _ => Modified };
         public event PropertyChangedEventHandler? PropertyChanged;
-        public void Update(ResultSheet? result)
+        public void SetComparison(SheetComparison comparison, ResultSheet? result)
         {
-            if (Alignment is not { } alignment) return;
-            Status = result?.Conflicts.Count > 0 ? $"冲突 {result.Conflicts.Count}" :
+            Comparison = comparison;
+            var status = result?.Conflicts.Count > 0 ? $"冲突 {result.Conflicts.Count}" :
                 Match.Sources.Mine is null && Match.Sources.Theirs is null ? "共同原版" :
                 Match.Sources.Mine is null ? "新增" : Match.Sources.Theirs is null ? "删除" :
-                alignment.Rows.Any(row => row.Issue is not null) ? "键待核对" :
-                alignment.ContentChanged(Side.Mine, Side.Theirs) ? "修改" : alignment.Moved.Count != 0 ? "顺序" : "相同";
+                comparison.KeyIssueCount != 0 ? "键待核对" : comparison.HasContentChanges ? "修改" :
+                comparison.Alignment.Moved.Count != 0 ? "顺序" : "相同";
+            if (Status == status) return;
+            Status = status;
             PropertyChanged?.Invoke(this, new(nameof(Status)));
             PropertyChanged?.Invoke(this, new(nameof(Accent)));
         }
