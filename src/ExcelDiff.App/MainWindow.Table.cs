@@ -20,7 +20,7 @@ public partial class MainWindow
 
     private enum Filter { All, Content, Order, Key, Conflicts }
     private Filter CurrentFilter => (Filter)Math.Max(0, RowFilter.SelectedIndex);
-    private DataGrid[] Grids => [MineGrid, TheirsGrid, ResultGrid];
+    private DataGrid[] Grids => [MineGrid, TheirsGrid];
 
     private void ResetSelection()
     {
@@ -33,10 +33,9 @@ public partial class MainWindow
     {
         if (MineGrid is null || syncingCells) return;
         var alignment = current?.Alignment;
-        var result = current is null ? null : merge?.Get(current.Match);
+        var result = current is null ? null : threeWayReview?.Get(current.Match);
         MineLabel.Text = $"{MineRole}  ·  {alignment?.Data.Mine?.Name ?? (files.Mine is null ? "工作簿" : "缺少此工作表")}";
         TheirsLabel.Text = $"{TheirRole}  ·  {alignment?.Data.Theirs?.Name ?? (files.Theirs is null ? "工作簿" : "缺少此工作表")}";
-        ResultLabel.Text = "合并结果  ·  " + (result is { Present: true } ? result.Name : "此工作表不在结果中");
         var anchor = alignment?.Key;
         MatchSummary.Text = alignment is null ? "" : anchor is null ? "按 Excel 行号" :
             "主键  " + string.Join(" + ", anchor.Columns.Select(id => alignment.ColumnsById[id].Label));
@@ -48,19 +47,8 @@ public partial class MainWindow
         syncingScroll = true;
         try
         {
-            var rebuild = displayedAlignment != alignment || ResultGrid.Columns.Count == 0 && merge is not null;
+            var rebuild = displayedAlignment != alignment;
             var rows = alignment?.Rows.Where(row => Visible(row, alignment, result)).ToList() ?? [];
-            if (alignment is not null && result is not null)
-            {
-                // Use one row sequence in all panes. Outside the result's sequence, removed rows
-                // remain visible near their source neighbours for review and navigation.
-                var eligible = rows.Select(row => row.Id).ToHashSet();
-                var order = result.Rows.Where(eligible.Contains).ToList();
-                var included = order.ToHashSet();
-                var next = 0;
-                for (var index = 0; index < rows.Count; index++)
-                    if (included.Contains(rows[index].Id)) rows[index] = alignment.RowsById[order[next++]];
-            }
             if (rebuild)
             {
                 foreach (var grid in Grids)
@@ -76,15 +64,8 @@ public partial class MainWindow
                 return;
             }
 
-            var resultRows = result is null ? null : PhysicalPositions(result.Rows,
-                alignment.Rows.Where(row => row.Positions[result.LayoutSide] > 0)
-                    .Select(row => (row.Id, row.Positions[result.LayoutSide])));
-            var resultCols = result is null ? null : PhysicalPositions(result.Columns,
-                alignment.Columns.Where(col => col.Positions[result.LayoutSide] > 0)
-                    .Select(col => (col.Id, col.Positions[result.LayoutSide])));
-            SetGrid(MineGrid, Side.Mine, null);
-            SetGrid(TheirsGrid, Side.Theirs, null);
-            if (merge is not null) SetGrid(ResultGrid, null, result);
+            SetGrid(MineGrid, Side.Mine);
+            SetGrid(TheirsGrid, Side.Theirs);
             if (selectedRow != 0 && rows.All(row => row.Id != selectedRow))
             {
                 selectedRow = 0;
@@ -92,14 +73,15 @@ public partial class MainWindow
             }
             SelectGridCells(scroll: selectedRow > 0, focus: null);
 
-            void SetGrid(DataGrid grid, Side? side, ResultSheet? actual)
+            void SetGrid(DataGrid grid, Side side)
             {
-                grid.ItemsSource = rows.Select(row => new GridRow(alignment, row, side, actual, resultRows, resultCols)).ToArray();
+                grid.ItemsSource = rows.Select(row => new GridRow(alignment, row, side, result)).ToArray();
                 if (grid.Columns.Count == 0)
                 {
                     grid.Columns.Add(new DataGridTextColumn
                     {
-                        Header = "行号", Width = new(58), IsReadOnly = true,
+                        Header = new TextBlock { Text = "行号", ToolTip = "右键合并整张工作表" },
+                        Width = new(58), IsReadOnly = true,
                         Binding = new Binding(nameof(GridRow.Number)) { Mode = BindingMode.OneWay },
                         ElementStyle = RowNumberStyle
                     });
@@ -110,9 +92,7 @@ public partial class MainWindow
                 for (var index = 0; index < alignment.Columns.Count; index++)
                 {
                     var column = alignment.Columns[index];
-                    var position = side is { } role ? column.Positions[role] : resultCols?.GetValueOrDefault(column.Id) ?? 0;
-                    var label = side is { } columnRole ? column.Labels[columnRole] : column.Label;
-                    grid.Columns[index + 1].Header = Header(position, label, column.Label);
+                    grid.Columns[index + 1].Header = Header(column.Positions[side], column.Labels[side], column.Label);
                 }
             }
         }
@@ -125,21 +105,6 @@ public partial class MainWindow
         }
     }
 
-    private static Dictionary<int, int> PhysicalPositions(IEnumerable<int> currentOrder, IEnumerable<(int Id, int Position)> originals)
-    {
-        var gaps = new Dictionary<int, int>();
-        var prior = 0;
-        foreach (var (id, position) in originals.OrderBy(item => item.Position))
-        {
-            gaps[id] = position - prior - 1;
-            prior = position;
-        }
-        var result = new Dictionary<int, int>();
-        var current = 0;
-        foreach (var id in currentOrder) result[id] = current += 1 + gaps.GetValueOrDefault(id);
-        return result;
-    }
-
     private static TextBlock Header(int position, string label, string matchedLabel)
     {
         var address = position == 0 ? "—" : Address.Letters(position);
@@ -147,7 +112,7 @@ public partial class MainWindow
         return new TextBlock
         {
             Text = full.Length == 0 ? address : address + "  " + full,
-            ToolTip = $"{address}  {full}".TrimEnd(), TextTrimming = TextTrimming.CharacterEllipsis,
+            ToolTip = $"{address}  {full}".TrimEnd() + " · 右键合并该列", TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
         };
     }
@@ -192,7 +157,7 @@ public partial class MainWindow
         return new()
         {
             MinWidth = 64, Width = new(Math.Clamp(column.Label.Length * 7 + 24, 118, 245)),
-            Binding = new Binding(path + ".Text") { Mode = BindingMode.TwoWay, UpdateSourceTrigger = UpdateSourceTrigger.Explicit },
+            Binding = new Binding(path + ".Text") { Mode = BindingMode.OneWay },
             ElementStyle = content, CellStyle = cell
         };
     }
@@ -239,7 +204,7 @@ public partial class MainWindow
     {
         var item = current;
         var alignment = item?.Alignment;
-        var result = item is null ? null : merge?.Get(item.Match);
+        var result = item is null ? null : threeWayReview?.Get(item.Match);
         var row = alignment?.RowsById.GetValueOrDefault(selectedRow);
         var column = alignment?.ColumnsById.GetValueOrDefault(selectedColumn);
         string Point(Side side) => row is null || column is null || row.Positions[side] == 0 || column.Positions[side] == 0
@@ -303,7 +268,7 @@ public partial class MainWindow
         }
         var content = alignment.Rows.Count(row => !row.IsHeader && alignment.RowChanged(row, Side.Mine, Side.Theirs));
         var count = MineGrid.Items.Count;
-        var result = merge?.Get(current.Match);
+        var result = threeWayReview?.Get(current.Match);
         StatusText.Text = $"{current.Label}  ·  显示 {count} 行  ·  内容变化 {content}  ·  顺序变化 {alignment.Moved.Count}" +
             (result is null ? "" : $"  ·  当前表待解决 {result.Conflicts.Count}");
     }
@@ -337,8 +302,7 @@ public partial class MainWindow
         return null;
     }
 
-    private sealed class GridRow(SheetAlignment alignment, RowMatch row, Side? side, ResultSheet? result,
-        IReadOnlyDictionary<int, int>? resultRows, IReadOnlyDictionary<int, int>? resultCols)
+    private sealed class GridRow(SheetAlignment alignment, RowMatch row, Side side, ResultSheet? result)
     {
         private static readonly Brush Insert = Brush("#DCEFE5");
         private static readonly Brush Delete = Brush("#F8E2DE");
@@ -349,9 +313,9 @@ public partial class MainWindow
         private static readonly Brush HeaderColor = Brush("#EAF0F4");
         public SheetAlignment Alignment => alignment;
         public RowMatch Row => row;
-        public string Number => Position(side is { } role ? row.Positions[role] : resultRows?.GetValueOrDefault(row.Id) ?? 0);
+        public string Number => Position(row.Positions[side]);
         public string RowTip => (row.Issue is null ? "" : row.Issue + " · ") +
-            $"原版 {Position(row.Positions.Base)} / 左侧 {Position(row.Positions.Mine)} / 右侧 {Position(row.Positions.Theirs)}";
+            $"原版 {Position(row.Positions.Base)} / 左侧 {Position(row.Positions.Mine)} / 右侧 {Position(row.Positions.Theirs)} · 右键合并该行";
 
         public GridCell this[int columnId]
         {
@@ -362,35 +326,19 @@ public partial class MainWindow
                 var conflict = result?.Conflicts.ContainsKey(new(ChangeScope.Cell, row.Id, columnId)) == true ||
                     result?.Conflicts.ContainsKey(new(ChangeScope.Row, row.Id)) == true ||
                     result?.Conflicts.ContainsKey(new(ChangeScope.Column, Column: columnId)) == true;
-                if (side is { } source)
-                {
-                    var rowIndex = row.Positions[source];
-                    var colIndex = column.Positions[source];
-                    var other = source == Side.Mine ? Side.Theirs : Side.Mine;
-                    var value = alignment.Value(source, row, column);
-                    if (rowIndex == 0 || colIndex == 0) return new("", "此版本缺少对应的行或列", row.Issue is null ? Missing : Invalid);
-                    var background = row.Issue is not null ? Invalid :
-                        row.Positions[other] == 0 || column.Positions[other] == 0 ? source == Side.Mine ? Delete : Insert :
-                        changed ? Change : row.IsHeader ? HeaderColor : null;
-                    return new(value.Display, $"{new Address(rowIndex, colIndex)}  ·  {DescribeValue(value)}", background);
-                }
-
-                var outputRow = resultRows?.GetValueOrDefault(row.Id) ?? 0;
-                var outputCol = resultCols?.GetValueOrDefault(columnId) ?? 0;
-                if (result is not { Present: true } || outputRow == 0 || outputCol == 0)
-                    return new("", "此行或列不在结果中", conflict ? Conflict : Missing);
-                var choice = result.Cell(row.Id, columnId).Value;
-                var changedResult = result.Overrides.ContainsKey((row.Id, columnId));
-                return new(choice.Display, $"{new Address(outputRow, outputCol)}  ·  {DescribeValue(choice)}",
-                    conflict ? Conflict : row.Issue is not null ? Invalid : changedResult ? Insert : row.IsHeader ? HeaderColor : null);
+                var rowIndex = row.Positions[side];
+                var colIndex = column.Positions[side];
+                var other = side == Side.Mine ? Side.Theirs : Side.Mine;
+                var value = alignment.Value(side, row, column);
+                if (rowIndex == 0 || colIndex == 0)
+                    return new("", "此版本缺少对应的行或列", conflict ? Conflict : row.Issue is null ? Missing : Invalid);
+                var background = conflict ? Conflict : row.Issue is not null ? Invalid :
+                    row.Positions[other] == 0 || column.Positions[other] == 0 ? side == Side.Mine ? Delete : Insert :
+                    changed ? Change : row.IsHeader ? HeaderColor : null;
+                return new(value.Display, $"{new Address(rowIndex, colIndex)}  ·  {DescribeValue(value)}", background);
             }
         }
     }
 
-    private sealed class GridCell(string text, string tip, Brush? background)
-    {
-        public string Text { get; set; } = text;
-        public string Tip { get; } = tip;
-        public Brush? Background { get; } = background;
-    }
+    private sealed record GridCell(string Text, string Tip, Brush? Background);
 }

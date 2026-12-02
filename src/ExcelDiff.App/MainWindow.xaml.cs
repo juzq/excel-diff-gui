@@ -17,12 +17,12 @@ public partial class MainWindow : Window
     private BySide<WorkbookFile?> files;
     private List<SheetItem> sheets = [];
     private SheetItem? current;
-    private MergeSession? merge;
+    private MergeSession? threeWayReview;
+    private WorkbookHistory history = new();
     private SaveTarget? svnTarget;
+    private string? mineInputPath;
     private CancellationTokenSource? work;
     private bool selectingSheet;
-    private bool saved;
-    private bool hasSaved;
     private bool externalMerge;
     private bool closed;
 
@@ -33,7 +33,6 @@ public partial class MainWindow : Window
         RenderRoles();
         MineGrid.Loaded += OnGridLoaded;
         TheirsGrid.Loaded += OnGridLoaded;
-        ResultGrid.Loaded += OnGridLoaded;
     }
 
     public int ExitCode { get; private set; }
@@ -63,16 +62,10 @@ public partial class MainWindow : Window
         if (picker.ShowDialog(this) != true) return;
         if (picker.FileNames.Length != 2)
         {
-            Report(new ArgumentException("请选择两份工作簿，或用「三方合并…」分别指定三个角色。"));
+            Report(new ArgumentException("请选择两份工作簿进行比较。"));
             return;
         }
         await OpenAsync(new(picker.FileNames[0], picker.FileNames[1]));
-    }
-
-    private async void OnOpenThree(object sender, RoutedEventArgs e)
-    {
-        if (work is not null) return;
-        if (Dialogs.ThreeFiles(this) is { } selected) await OpenAsync(selected);
     }
 
     private void OnDragOver(object sender, DragEventArgs e)
@@ -96,7 +89,6 @@ public partial class MainWindow : Window
 
     private async Task OpenAsync(OpenRequest request)
     {
-        if (!ConfirmDiscard()) return;
         await Busy("正在读取工作簿目录…", async token =>
         {
             var opened = await Task.Run(() =>
@@ -108,25 +100,28 @@ public partial class MainWindow : Window
                 var target = request.Output is { } path ? SaveTarget.Capture(path) : null;
                 return (Files: new BySide<WorkbookFile?>(original, mine, theirs), Target: target);
             }, token);
+            history.Dispose();
+            history = new();
             files = opened.Files;
             svnTarget = opened.Target;
-            merge = request.ThreeWay ? new(Side.Mine, true) : null;
-            saved = false;
-            hasSaved = false;
-            if (!externalMerge) ExitCode = 0;
-            if (svnTarget is not null) ExitCode = 1;
-            var matches = preferences.MatchSheets(files);
-            sheets = matches.Select(match => new SheetItem(match)).ToList();
-            current = null;
-            ResetSelection();
+            mineInputPath = files.Mine!.Path;
+            ExitCode = externalMerge ? 1 : 0;
             ChangedSheets.IsChecked = true;
             RowFilter.SelectedIndex = 0;
-            StartPanel.Visibility = sheets.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            RenderRoles();
-            UpdateButtons();
-            RefreshSheetList(sheets.FirstOrDefault());
-            await LoadAll(token);
+            await ReloadComparison(null, token);
         }, startup: arguments.Length > 0 && files.Mine is null);
+    }
+
+    private async Task ReloadComparison(string? preferredSheet, CancellationToken token)
+    {
+        threeWayReview = ThreeWay ? new(Side.Mine, true) : null;
+        sheets = preferences.MatchSheets(files).Select(match => new SheetItem(match)).ToList();
+        StartPanel.Visibility = sheets.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ResetSelection();
+        RenderRoles();
+        UpdateButtons();
+        RefreshSheetList(sheets.FirstOrDefault(item => item.Match.Name == preferredSheet));
+        await LoadAll(token);
     }
 
     private async void OnSheetChanged(object sender, SelectionChangedEventArgs e)
@@ -136,7 +131,7 @@ public partial class MainWindow : Window
         ResetSelection();
         if (next.Alignment is not null)
         {
-            if (merge is not null) merge.Register(next.Alignment);
+            threeWayReview?.Register(next.Alignment);
             RenderTable();
         }
         else await Busy("正在比较工作表…", token => LoadSheet(next, token));
@@ -146,9 +141,7 @@ public partial class MainWindow : Window
     {
         if (item.Alignment is null)
             item.Alignment = await Task.Run(() => CreateAlignment(item.Match, token), token);
-        if (merge is not null && merge.Get(item.Match) is null)
-            merge.Register(item.Alignment);
-        item.Update(merge?.Get(item.Match));
+        item.Update(threeWayReview?.Register(item.Alignment));
         if (item == current) RenderTable();
     }
 
@@ -166,7 +159,7 @@ public partial class MainWindow : Window
             token.ThrowIfCancellationRequested();
             var item = sheets[index];
             StatusText.Text = $"正在比较工作表 {index + 1}/{sheets.Count}  ·  {item.Label}";
-            if (item.Alignment is null || merge is not null && merge.Get(item.Match) is null)
+            if (item.Alignment is null || threeWayReview is not null && threeWayReview.Get(item.Match) is null)
                 await LoadSheet(item, token);
         }
         UpdateButtons();
@@ -197,77 +190,6 @@ public partial class MainWindow : Window
         RefreshSheetList(current);
     }
 
-    private async void OnBeginMerge(object sender, RoutedEventArgs e)
-    {
-        if (work is not null || merge is not null || current?.Alignment is null) return;
-        if (Dialogs.ChooseBottom(this) is not { } bottom) return;
-        merge = new(bottom, false);
-        await Busy("正在创建合并结果…", LoadAll);
-        RenderTable();
-    }
-
-    private void OnUndo(object sender, RoutedEventArgs e)
-    {
-        if (work is not null || merge?.Undo() is not { } match) return;
-        saved = false;
-        var item = sheets.Single(item => item.Match == match);
-        item.Update(merge.Get(match));
-        RefreshSheetList(item);
-        UpdateButtons();
-    }
-
-    private async void OnSave(object sender, RoutedEventArgs e) => await SaveResult(saveAs: false);
-
-    private async void OnSaveAs(object sender, RoutedEventArgs e) => await SaveResult(saveAs: true);
-
-    private async Task SaveResult(bool saveAs)
-    {
-        if (work is not null || merge is null) return;
-        if (ResultGrid.IsKeyboardFocusWithin && !ResultGrid.CommitEdit(DataGridEditingUnit.Cell, true)) return;
-        await Busy("正在检查保存内容…", async token =>
-        {
-            await LoadAll(token);
-            if (merge.Results.Any(result => result.Conflicts.Count > 0))
-            {
-                StatusText.Text = "请先解决全部冲突。";
-                Navigate(1, conflictsOnly: true);
-                return;
-            }
-
-            var bottom = files[merge.Bottom]!;
-            var target = svnTarget ?? new SaveTarget(bottom.Path, bottom.Version);
-            if (saveAs)
-            {
-                var picker = new SaveFileDialog
-                {
-                    Title = "另存合并结果", Filter = "Excel 工作簿 (*.xlsx)|*.xlsx", DefaultExt = ".xlsx",
-                    AddExtension = true, OverwritePrompt = true,
-                    FileName = Preferences.LogicalName(bottom.Path) + "-合并.xlsx"
-                };
-                if (picker.ShowDialog(this) != true) return;
-                if (!string.Equals(Path.GetExtension(picker.FileName), ".xlsx", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("另存文件名必须使用 .xlsx 扩展名。");
-                var destination = Path.GetFullPath(picker.FileName);
-                var input = new[] { files.Base, files.Mine, files.Theirs }.OfType<WorkbookFile>().FirstOrDefault(file =>
-                    SamePath(file.Path, destination));
-                target = svnTarget is { } workingCopy && SamePath(workingCopy.Path, destination) ? workingCopy :
-                    input is not null ? new(destination, input.Version) : SaveTarget.Capture(destination);
-            }
-            StatusText.Text = "正在写入并复读合并结果…";
-            await Task.Run(() => WorkbookSave.Save(files, merge, target, token), token);
-            saved = hasSaved = true;
-            StatusText.Text = $"已保存 {target.Path}";
-            StatusText.ToolTip = target.Path;
-            if (svnTarget is { } output && SamePath(output.Path, target.Path))
-            {
-                ExitCode = 0;
-                _ = Dispatcher.InvokeAsync(Close);
-            }
-        });
-    }
-
-    private static bool SamePath(string left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
-
     private async Task Busy(string message, Func<CancellationToken, Task> operation, bool startup = false)
     {
         if (work is not null) return;
@@ -278,7 +200,6 @@ public partial class MainWindow : Window
         CompareBar.IsEnabled = false;
         ChangedSheets.IsEnabled = false;
         SheetPairs.IsEnabled = false;
-        ResultPanel.IsEnabled = false;
         StatusText.Text = message;
         UpdateButtons();
         try { await operation(cancellation.Token); }
@@ -299,7 +220,6 @@ public partial class MainWindow : Window
                 CancelButton.Visibility = Visibility.Collapsed;
                 SheetList.IsEnabled = true;
                 ChangedSheets.IsEnabled = true;
-                ResultPanel.IsEnabled = true;
                 SheetPairs.IsEnabled = sheets.Count > 1;
                 CompareBar.IsEnabled = current?.Alignment is not null;
                 UpdateButtons();
@@ -332,25 +252,14 @@ public partial class MainWindow : Window
 
     private void UpdateButtons()
     {
-        UndoButton.IsEnabled = work is null && merge?.CanUndo == true;
-        SaveAsButton.IsEnabled = SaveButton.IsEnabled = work is null && merge is not null;
-        var outputPath = svnTarget?.Path ?? (merge is null ? null : files[merge.Bottom]?.Path);
-        SaveButton.ToolTip = outputPath is null ? "Ctrl+S" : $"写回 {outputPath}（Ctrl+S）";
-        BeginMerge.Visibility = merge is null ? Visibility.Visible : Visibility.Collapsed;
+        UndoButton.IsEnabled = work is null && history.CanUndo;
+        RedoButton.IsEnabled = work is null && history.CanRedo;
         ConflictNext.Visibility = ConflictPrevious.Visibility = ThreeWay ? Visibility.Visible : Visibility.Collapsed;
-        ConflictNext.IsEnabled = ConflictPrevious.IsEnabled = merge?.Results.Any(result => result.Conflicts.Count > 0) == true;
-        ResultSplitter.Visibility = ResultPanel.Visibility = merge is null ? Visibility.Collapsed : Visibility.Visible;
-        if (merge is not null && ResultHeight.Height.Value == 0) ResultHeight.Height = new(0.7, GridUnitType.Star);
-        if (merge is null) ResultHeight.Height = new(0);
-        TakeMine.Content = $"采纳{MineRole} ▾";
-        TakeTheirs.Content = $"采纳{TheirRole} ▾";
+        ConflictNext.IsEnabled = ConflictPrevious.IsEnabled =
+            threeWayReview?.Results.Any(result => result.Conflicts.Count > 0) == true;
     }
 
     private void OnCancelWork(object sender, RoutedEventArgs e) => work?.Cancel();
-
-    private bool ConfirmDiscard() => saved || merge is null || (!hasSaved && !merge.HasActions) ||
-        MessageBox.Show(this, "当前合并有未保存的选择。放弃并继续？", Title,
-            MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
@@ -360,7 +269,11 @@ public partial class MainWindow : Window
             e.Cancel = true;
             return;
         }
-        if (!ConfirmDiscard()) { e.Cancel = true; return; }
+        if (svnTarget is { } output && history.HasApplied(output.Path) &&
+            sheets.All(item => item.Alignment is not null) &&
+            threeWayReview?.Results.Any(result => result.Conflicts.Count > 0) == false)
+            ExitCode = 0;
+        history.Dispose();
         closed = true;
     }
 
@@ -373,17 +286,11 @@ public partial class MainWindow : Window
 
     private void OnShortcut(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.S && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
-        {
-            e.Handled = true;
-            OnSaveAs(sender, e);
-            return;
-        }
         if (Keyboard.Modifiers == ModifierKeys.Control)
         {
             if (e.Key == Key.O) { e.Handled = true; OnOpenTwo(sender, e); }
-            if (e.Key == Key.S) { e.Handled = true; OnSave(sender, e); }
-            if (e.Key == Key.Z && Keyboard.FocusedElement is not TextBox) { e.Handled = true; OnUndo(sender, e); }
+            if (e.Key == Key.Z) { e.Handled = true; OnUndo(sender, e); }
+            if (e.Key == Key.Y) { e.Handled = true; OnRedo(sender, e); }
         }
         if (e.Key == Key.F7)
         {

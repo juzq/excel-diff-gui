@@ -1,37 +1,11 @@
 using System.Windows;
 using System.Windows.Controls;
 using ExcelDiff.Core;
-using Microsoft.Win32;
 
 namespace ExcelDiff.App;
 
 internal static class Dialogs
 {
-    internal static OpenRequest? ThreeFiles(Window owner)
-    {
-        var dialog = new Form(owner, "打开三方合并", 720, 300);
-        var original = FileInput(dialog, "共同原版");
-        var mine = FileInput(dialog, "我的版本");
-        var theirs = FileInput(dialog, "对方版本");
-        OpenRequest? result = null;
-        dialog.Finish("开始合并", () =>
-        {
-            if (new[] { original, mine, theirs }.Any(input => string.IsNullOrWhiteSpace(input.Text)))
-                throw new ArgumentException("请选择共同原版、我的版本和对方版本。");
-            result = new(mine.Text.Trim(), theirs.Text.Trim(), original.Text.Trim());
-        });
-        return dialog.ShowDialog() == true ? result : null;
-    }
-
-    internal static Side? ChooseBottom(Window owner)
-    {
-        var dialog = new Form(owner, "选择合并底稿", 460, 230);
-        dialog.Hint("结果会沿用底稿的单元格格式。之后可从任一侧采纳改动。");
-        var choice = dialog.Pick("合并底稿", new[] { "左侧工作簿", "右侧工作簿" });
-        dialog.Finish("开始挑选", () => { });
-        return dialog.ShowDialog() == true ? choice.SelectedIndex == 0 ? Side.Mine : Side.Theirs : null;
-    }
-
     internal static BySide<SheetSource?>? PairSheets(Window owner, IReadOnlyList<SheetMatch> matches, SheetMatch? current,
         bool threeWay)
     {
@@ -156,26 +130,6 @@ internal static class Dialogs
 
     private static string Rows(int[] rows) => rows.Length == 0 ? "无" : string.Join(", ", rows.Take(12)) +
         (rows.Length > 12 ? $"… 共 {rows.Length} 行" : "");
-
-    private static TextBox FileInput(Form dialog, string title)
-    {
-        var picker = new Button { Content = "浏览…", Padding = new(10, 4, 10, 4), Margin = new(7, 0, 0, 0) };
-        var dock = new DockPanel();
-        DockPanel.SetDock(picker, Dock.Right);
-        dock.Children.Add(picker);
-        var editor = new TextBox { Padding = new(5), VerticalContentAlignment = VerticalAlignment.Center };
-        dock.Children.Add(editor);
-        dialog.Add(title, dock);
-        picker.Click += (_, _) =>
-        {
-            var file = new OpenFileDialog
-            {
-                Title = "选择" + title, Filter = "Excel 工作簿 (*.xlsx)|*.xlsx|所有文件|*.*", CheckFileExists = true
-            };
-            if (file.ShowDialog(dialog) == true) editor.Text = file.FileName;
-        };
-        return editor;
-    }
 
     private sealed record SheetOption(SheetSource? Source)
     {

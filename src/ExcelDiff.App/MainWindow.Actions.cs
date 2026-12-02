@@ -1,6 +1,10 @@
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Threading;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Media3D;
+using ExcelDiff.OpenXml;
 using ExcelDiff.Core;
 
 namespace ExcelDiff.App;
@@ -14,13 +18,9 @@ public partial class MainWindow
         await Busy("正在应用匹配设置…", async token =>
         {
             var alignment = await Task.Run(() => new SheetAlignment(item.Match, rules, token), token);
-            if (merge is not null)
-            {
-                merge.Reconfigure(alignment);
-                saved = false;
-            }
+            threeWayReview?.Reconfigure(alignment);
             item.Alignment = alignment;
-            item.Update(merge?.Get(item.Match));
+            item.Update(threeWayReview?.Get(item.Match));
             ResetSelection();
             RefreshSheetList(item);
             try { preferences.Put(files, item.Match, rules); }
@@ -44,14 +44,9 @@ public partial class MainWindow
         await Busy("正在配对工作表…", async token =>
         {
             var newAlignment = await Task.Run(() => CreateAlignment(newMatch, token), token);
-            merge?.Forget(touched.Select(item => item.Match));
+            threeWayReview?.Forget(touched.Select(item => item.Match));
             var next = new SheetItem(newMatch) { Alignment = newAlignment };
-            if (merge is not null)
-            {
-                merge.Register(newAlignment);
-                saved = false;
-            }
-            next.Update(merge?.Get(newMatch));
+            next.Update(threeWayReview?.Register(newAlignment));
             var byMatch = sheets.ToDictionary(item => item.Match);
             sheets = Preferences.Pair(sheets.Select(item => item.Match).ToArray(), pair).Select(match =>
                 match == newMatch ? next : byMatch.GetValueOrDefault(match) ?? new SheetItem(match)).ToList();
@@ -66,114 +61,155 @@ public partial class MainWindow
         });
     }
 
-    private void OnTakeMine(object sender, RoutedEventArgs e) => ShowTakeMenu(TakeMine, Side.Mine);
-    private void OnTakeTheirs(object sender, RoutedEventArgs e) => ShowTakeMenu(TakeTheirs, Side.Theirs);
-
-    private void ShowTakeMenu(Button button, Side side)
+    private void OnMergeMenu(object sender, MouseButtonEventArgs e)
     {
-        if (work is not null || current?.Alignment is not { } sheet || merge?.Get(current.Match) is not { } result) return;
-        var menu = new ContextMenu { PlacementTarget = button, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
-        var hasSheet = sheet.Data[side] is not null;
-        var row = sheet.RowsById.GetValueOrDefault(selectedRow);
-        var column = sheet.ColumnsById.GetValueOrDefault(selectedColumn);
-        if (ConflictFor(result) is { } conflict)
-        {
-            var deletes = conflict.Target.Scope switch
-            {
-                ChangeScope.Sheet => !hasSheet,
-                ChangeScope.Row => sheet.RowsById[conflict.Target.Row].Positions[side] == 0,
-                ChangeScope.Column => sheet.ColumnsById[conflict.Target.Column].Positions[side] == 0,
-                _ => false
-            };
-            var label = deletes ? conflict.Target.Scope switch
-            {
-                ChangeScope.Sheet => "从结果中删除此 Sheet（解决冲突）",
-                ChangeScope.Column => "从结果中删除此列（解决冲突）",
-                _ => "从结果中删除此行（解决冲突）"
-            } : "用此版本解决当前冲突";
-            Add(label, conflict.Target);
-            menu.Items.Add(new Separator());
-        }
-
-        if (row is { Issue: null } && column is not null && row.Positions[side] > 0 && column.Positions[side] > 0 &&
-            result.Rows.Contains(row.Id) && result.Columns.Contains(column.Id))
-            Add("采纳此单元格", new(ChangeScope.Cell, row.Id, column.Id));
-        if (row is not null && result.Present && (row.Positions[side] > 0 || result.Rows.Contains(row.Id)))
-            Add(row.Positions[side] == 0 ? "从结果中删除此行" : "采纳此行", new(ChangeScope.Row, row.Id));
-        if (column is not null && result.Present && (column.Positions[side] > 0 || result.Columns.Contains(column.Id)))
-            Add(column.Positions[side] == 0 ? "从结果中删除此列" : "采纳此列", new(ChangeScope.Column, Column: column.Id));
-        if (hasSheet && result.Present && sheet.Data[side]!.Name != result.Name)
-            Add("采纳工作表名称", new(ChangeScope.Name));
-        if (hasSheet && result.Present && sheet.Moved.Count > 0)
-            Add("采纳此版本的记录顺序", new(ChangeScope.Order));
-        if (hasSheet || result.Present)
-            Add(hasSheet ? "采纳整张 Sheet" : "从结果中删除此 Sheet", new(ChangeScope.Sheet));
-        if (menu.Items.Count == 0) menu.Items.Add(new MenuItem { Header = "当前版本无可采纳的项目", IsEnabled = false });
+        if (work is not null || sender is not DataGrid grid || current is not { Alignment: { } alignment } item ||
+            e.OriginalSource is not DependencyObject clicked || MergeTarget(alignment, clicked) is not { } target) return;
+        var source = grid == MineGrid ? Side.Mine : Side.Theirs;
+        var menu = new ContextMenu { PlacementTarget = grid, Placement = PlacementMode.MousePoint };
+        menu.Items.Add(CreateMergeItem(item, target, source));
+        e.Handled = true;
         menu.IsOpen = true;
+    }
 
-        void Add(string label, ChangeTarget target)
+    private static ChangeTarget? MergeTarget(SheetAlignment sheet, DependencyObject clicked)
+    {
+        for (DependencyObject? element = clicked; element is not null; element = element switch
         {
-            var action = new MenuItem { Header = label };
-            action.Click += (_, _) =>
-            {
-                if (current is null || merge is null) return;
-                try
-                {
-                    if ((target.Scope == ChangeScope.Sheet || label.StartsWith("从结果中删除", StringComparison.Ordinal)) &&
-                        MessageBox.Show(this, $"确认{label}？可撤销此操作。", Title, MessageBoxButton.YesNo,
-                            MessageBoxImage.Question) != MessageBoxResult.Yes) return;
-                    merge.Take(current.Match, target, side);
-                    AfterAction();
-                }
-                catch (Exception error) { Report(error); }
-            };
-            menu.Items.Add(action);
-        }
-    }
-
-    private void AfterAction()
-    {
-        saved = false;
-        current?.Update(current is null ? null : merge?.Get(current.Match));
-        RenderTable();
-        UpdateButtons();
-    }
-
-    private void OnBeginningEdit(object sender, DataGridBeginningEditEventArgs e)
-    {
-        if (work is not null || current is null || e.Row.Item is not GridRow row ||
-            e.Column.DisplayIndex < 1 || merge?.Get(current.Match) is not { Present: true } result ||
-            !result.Rows.Contains(row.Row.Id) || !result.Columns.Contains(row.Alignment.Columns[e.Column.DisplayIndex - 1].Id))
-            e.Cancel = true;
-        else ResultGrid.PreparingCellForEdit += SetEditor;
-    }
-
-    private void SetEditor(object? sender, DataGridPreparingCellForEditEventArgs e)
-    {
-        ResultGrid.PreparingCellForEdit -= SetEditor;
-        if (e.EditingElement is not TextBox editor || e.Row.Item is not GridRow row || current is null ||
-            merge?.Get(current.Match) is not { } result) return;
-        var value = result.Cell(row.Row.Id, row.Alignment.Columns[e.Column.DisplayIndex - 1].Id).Value;
-        editor.Text = value.EditText;
-        editor.ToolTip = "直接输入数值或公式。用英文单引号开头可保留文本，例如 '25。";
-        editor.SelectAll();
-    }
-
-    private void OnCellEditEnding(object sender, DataGridCellEditEndingEventArgs e)
-    {
-        if (e.EditAction != DataGridEditAction.Commit || current is null || merge is null ||
-            e.EditingElement is not TextBox editor || e.Row.Item is not GridRow row) return;
-        var col = row.Alignment.Columns[e.Column.DisplayIndex - 1].Id;
-        try
+            Visual or Visual3D => VisualTreeHelper.GetParent(element),
+            FrameworkContentElement content => content.Parent,
+            ContentElement content => ContentOperations.GetParent(content),
+            _ => null
+        })
         {
-            var prior = merge.Get(current.Match)!.Cell(row.Row.Id, col).Value;
-            var target = new ChangeTarget(ChangeScope.Cell, row.Row.Id, col);
-            if (prior.EditText == editor.Text && !merge.Get(current.Match)!.Conflicts.ContainsKey(target)) return;
-            var value = prior.EditText == editor.Text ? prior : CellValue.ParseEdit(editor.Text);
-            merge.Edit(current.Match, row.Row.Id, col, value);
-            Dispatcher.InvokeAsync(AfterAction, DispatcherPriority.Background);
+            if (element is DataGridColumnHeader { Column: { } header })
+                return header.DisplayIndex == 0 ? new(ChangeScope.Sheet) :
+                    new(ChangeScope.Column, Column: sheet.Columns[header.DisplayIndex - 1].Id);
+            if (element is DataGridCell { DataContext: GridRow row, Column: { } cell })
+                return cell.DisplayIndex == 0 ? new(ChangeScope.Row, row.Row.Id) :
+                    new(ChangeScope.Cell, row.Row.Id, sheet.Columns[cell.DisplayIndex - 1].Id);
+            if (element is DataGrid) break;
         }
-        catch (Exception error) { e.Cancel = true; Report(error); }
+        return null;
+    }
+
+    private MenuItem CreateMergeItem(SheetItem item, ChangeTarget target, Side source)
+    {
+        var sheet = item.Alignment!;
+        var destination = source == Side.Mine ? Side.Theirs : Side.Mine;
+        var targetName = destination == Side.Mine ? "左侧" : "右侧";
+        var sourceSheet = sheet.Data[source];
+        var targetSheet = sheet.Data[destination];
+        var row = sheet.RowsById.GetValueOrDefault(target.Row);
+        var column = sheet.ColumnsById.GetValueOrDefault(target.Column);
+        var action = target.Scope switch
+        {
+            ChangeScope.Row => "合并该行",
+            ChangeScope.Column => "合并该列",
+            ChangeScope.Sheet => "合并整张工作表",
+            _ => "合并单元格"
+        };
+        bool Exists(Side side) => target.Scope switch
+        {
+            ChangeScope.Row => row!.Positions[side] > 0,
+            ChangeScope.Column => column!.Positions[side] > 0,
+            ChangeScope.Sheet => sheet.Data[side] is not null,
+            _ => true
+        };
+        var deletes = !Exists(source) && Exists(destination);
+        var suffix = deletes ? target.Scope switch
+        {
+            ChangeScope.Row => "（删除该行）",
+            ChangeScope.Column => "（删除该列）",
+            _ => "（删除工作表）"
+        } : "";
+        var output = Destination(destination);
+        string? blocked = null;
+        if (SamePath(files[source]!.Path, output.Path) ||
+            files.Base is { } original && SamePath(original.Path, output.Path))
+            blocked = "输入和目标指向同一文件，无法执行此合并。";
+        else if (target.Scope != ChangeScope.Sheet && (sourceSheet is null || targetSheet is null))
+            blocked = "请先合并整张工作表。";
+        else if (target.Scope == ChangeScope.Cell)
+        {
+            if (row!.Issue is not null)
+                blocked = "此行无法唯一匹配，请先调整主键或合并整行。";
+            else if (row.Positions[source] == 0 || row.Positions[destination] == 0 ||
+                column!.Positions[source] == 0 || column.Positions[destination] == 0)
+                blocked = "请先合并对应的行或列。";
+            else if (sheet.Value(source, row, column) == sheet.Value(destination, row, column))
+                blocked = "两侧单元格的内容相同。";
+        }
+        else if (!Exists(source) && !Exists(destination))
+            blocked = "两侧都没有要合并的内容。";
+
+        var option = new MenuItem
+        {
+            Header = $"{action}到{targetName}{suffix}",
+            IsEnabled = blocked is null,
+            ToolTip = blocked ?? $"自动写回 {output.Path}"
+        };
+        ToolTipService.SetShowOnDisabled(option, true);
+        option.Click += async (_, _) => await MergeInto(item, target, source, destination);
+        return option;
+    }
+
+    private SaveTarget Destination(Side side)
+    {
+        var input = files[side]!;
+        if (side == Side.Mine && svnTarget is { } output && !SamePath(output.Path, input.Path)) return output;
+        return new(input.Path, input.Version);
+    }
+
+    private static bool SamePath(string left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+
+    private async Task MergeInto(SheetItem item, ChangeTarget target, Side source, Side destination)
+    {
+        if (work is not null || !sheets.Contains(item)) return;
+        await Busy("正在合并并保存…", async token =>
+        {
+            if (sheets.Any(sheet => sheet.Alignment is null)) await LoadAll(token);
+            var output = Destination(destination);
+            var operation = new MergeSession(destination, false);
+            foreach (var sheet in sheets) operation.Register(sheet.Alignment!);
+            operation.Take(item.Match, target, source);
+            if (await Task.Run(() => history.Apply(files, operation, output, token), token))
+                await RefreshAfterWrite(destination, item.Match.Name, $"已保存 {output.Path}");
+        });
+    }
+
+    private async void OnUndo(object sender, RoutedEventArgs e) => await ApplyHistory(backwards: true);
+    private async void OnRedo(object sender, RoutedEventArgs e) => await ApplyHistory(backwards: false);
+
+    private async Task ApplyHistory(bool backwards)
+    {
+        if (work is not null || !(backwards ? history.CanUndo : history.CanRedo)) return;
+        var selected = current?.Match.Name;
+        var label = backwards ? "撤销" : "恢复";
+        await Busy($"正在{label}并写回文件…", async token =>
+        {
+            var side = await Task.Run(() => backwards ? history.Undo(token) : history.Redo(token), token);
+            if (side is { } changed)
+                await RefreshAfterWrite(changed, selected, $"已{label}并写回文件");
+        });
+    }
+
+    private async Task RefreshAfterWrite(Side changed, string? preferredSheet, string status)
+    {
+        var path = changed == Side.Mine ? mineInputPath! : files.Theirs!.Path;
+        if (changed == Side.Mine && svnTarget is { } output && history.HasApplied(output.Path)) path = output.Path;
+        var viewer = viewers.GetValueOrDefault(MineGrid);
+        var horizontal = viewer?.HorizontalOffset ?? 0;
+        var vertical = viewer?.VerticalOffset ?? 0;
+        // A completed disk write must be reflected in the window even if cancellation arrives during refresh.
+        files = files.With(changed, await Task.Run(() => new WorkbookFile(path)));
+        await ReloadComparison(preferredSheet, CancellationToken.None);
+        if (current?.Match.Name == preferredSheet && viewer is not null)
+        {
+            viewer.ScrollToHorizontalOffset(horizontal);
+            viewer.ScrollToVerticalOffset(vertical);
+        }
+        StatusText.Text = status;
     }
 
     private async void OnNext(object sender, RoutedEventArgs e) => await Move(1, false);
@@ -234,7 +270,7 @@ public partial class MainWindow
         var sheet = item.Alignment!;
         if (conflictsOnly)
         {
-            foreach (var target in merge?.Get(item.Match)?.Conflicts.Keys ?? Enumerable.Empty<ChangeTarget>())
+            foreach (var target in threeWayReview?.Get(item.Match)?.Conflicts.Keys ?? Enumerable.Empty<ChangeTarget>())
                 yield return target;
             yield break;
         }

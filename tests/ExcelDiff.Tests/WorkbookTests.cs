@@ -327,6 +327,84 @@ public sealed class WorkbookTests
         Assert.Equal(oldLeft, FileVersion.Read(right));
     }
 
+    [Fact]
+    public void UndoAndRedoRestoreBothFilesInChronologicalOrder()
+    {
+        using var temp = new WorkArea("双向历史");
+        using var history = new WorkbookHistory();
+        var headers = new[] { T("id"), T("award") };
+        var left = Create(temp.File("左侧.xlsx"), [Grid("任务", headers, [N(1), N(25)], [N(2), N(55)])]);
+        var right = Create(temp.File("右侧.xlsx"), [Grid("任务", headers, [N(1), N(40)], [N(2), N(60)])]);
+        var initialLeft = FileVersion.Read(left);
+        var initialRight = FileVersion.Read(right);
+
+        Apply(Side.Theirs, 2);
+        var editedRight = FileVersion.Read(right);
+        Assert.Equal(N(25), new WorkbookFile(right).Sheets[0].Load().Get(2, 2));
+        Apply(Side.Mine, 3);
+        var editedLeft = FileVersion.Read(left);
+        Assert.Equal(N(60), new WorkbookFile(left).Sheets[0].Load().Get(3, 2));
+        Assert.Equal(editedRight, FileVersion.Read(right));
+
+        using (File.Open(left, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.ThrowsAny<IOException>(() => history.Undo());
+        Assert.False(history.CanRedo);
+        Assert.Equal(editedLeft, FileVersion.Read(left));
+        Assert.Equal(Side.Mine, history.Undo());
+        Assert.Equal(initialLeft, FileVersion.Read(left));
+        Assert.Equal(Side.Theirs, history.Undo());
+        Assert.Equal(initialRight, FileVersion.Read(right));
+        Assert.False(history.CanUndo);
+        Assert.Equal(Side.Theirs, history.Redo());
+        Assert.Equal(editedRight, FileVersion.Read(right));
+        Assert.Equal(Side.Mine, history.Redo());
+        Assert.Equal(editedLeft, FileVersion.Read(left));
+        Assert.False(history.CanRedo);
+        history.Undo();
+        Apply(Side.Theirs, 3);
+        Assert.False(history.CanRedo);
+        Assert.Equal(N(55), new WorkbookFile(right).Sheets[0].Load().Get(3, 2));
+
+        void Apply(Side destination, int rowNumber)
+        {
+            var files = new BySide<WorkbookFile?>(null, new(left), new(right));
+            var match = new SheetMatch(new(null, files.Mine!.Sheets[0], files.Theirs!.Sheets[0]));
+            var alignment = new SheetAlignment(match);
+            var merge = new MergeSession(destination, false);
+            merge.Register(alignment);
+            var row = alignment.Rows.Single(item => item.Positions[destination] == rowNumber);
+            merge.Take(match, new(ChangeScope.Cell, row.Id, 2), destination == Side.Mine ? Side.Theirs : Side.Mine);
+            var target = files[destination]!;
+            Assert.True(history.Apply(files, merge, new(target.Path, target.Version)));
+        }
+    }
+
+    [Fact]
+    public void UndoAnInitiallyAbsentMergeOutputAndRejectExternalReplacement()
+    {
+        using var temp = new WorkArea("新文件历史");
+        using var history = new WorkbookHistory();
+        var sheet = Grid("任务", [T("id"), T("award")], [N(1), N(25)]);
+        var draft = Create(temp.File("底稿.xlsx"), [sheet]);
+        var plan = Session(null, draft, draft);
+        var output = temp.File("结果.xlsx");
+        Assert.True(history.Apply(plan.Files, plan.Merge, new(output, null)));
+        var written = FileVersion.Read(output);
+        Assert.True(history.HasApplied(output));
+        Assert.Equal(Side.Mine, history.Undo());
+        Assert.False(File.Exists(output));
+        Assert.False(history.HasApplied(output));
+        Assert.Equal(Side.Mine, history.Redo());
+        Assert.Equal(written, FileVersion.Read(output));
+
+        Create(output, [Grid("任务", [T("id"), T("award")], [N(1), N(90)])]);
+        var external = FileVersion.Read(output);
+        Assert.ThrowsAny<IOException>(() => history.Undo());
+        Assert.Equal(external, FileVersion.Read(output));
+        Assert.True(history.CanUndo);
+        Assert.False(history.CanRedo);
+    }
+
     private static void Validate(SpreadsheetDocument document)
     {
         var validator = new DocumentFormat.OpenXml.Validation.OpenXmlValidator(FileFormatVersions.Office2019);
