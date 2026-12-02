@@ -22,7 +22,7 @@ public partial class MainWindow
             item.SetComparison(comparison, threeWayReview?.Get(item.Match));
             ResetSelection();
             RefreshSheetList(item);
-            try { preferences.Put(files, item.Match, rules); }
+            try { preferences.Put(history!.Inputs, item.Match, rules); }
             catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException)
             {
                 StatusText.Text = "规则已应用到当前会话，本地设置写入失败。";
@@ -42,14 +42,14 @@ public partial class MainWindow
         if (touched.Length == 1 && touched[0].Match == newMatch) return;
         await Busy("正在配对工作表…", async token =>
         {
-            var comparison = await Task.Run(() => CreateComparison(files, newMatch, token), token);
+            var comparison = await Task.Run(() => CreateComparison(history!.Inputs, newMatch, token), token);
             threeWayReview?.Forget(touched.Select(item => item.Match));
             var next = new SheetItem(newMatch);
             next.SetComparison(comparison, threeWayReview?.Register(comparison.Alignment));
             var byMatch = sheets.ToDictionary(item => item.Match);
             sheets = Preferences.Pair(sheets.Select(item => item.Match).ToArray(), pair).Select(match =>
                 match == newMatch ? next : byMatch.GetValueOrDefault(match) ?? new SheetItem(match)).ToList();
-            try { preferences.SaveSheets(files, sheets.Select(item => item.Match)); }
+            try { preferences.SaveSheets(history!.Inputs, sheets.Select(item => item.Match)); }
             catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException)
             {
                 StatusText.ToolTip = error.Message;
@@ -69,6 +69,30 @@ public partial class MainWindow
         menu.Items.Add(CreateMergeItem(item, target, source));
         e.Handled = true;
         menu.IsOpen = true;
+    }
+
+    private async void OnEditCell(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount != 2 || work is not null || history is null || sender is not DataGrid grid ||
+            current is not { Alignment: { } alignment } item || e.OriginalSource is not DependencyObject clicked ||
+            MergeTarget(alignment, clicked) is not { Scope: ChangeScope.Cell } target) return;
+
+        var side = grid == MineGrid ? Side.Mine : Side.Theirs;
+        var row = alignment.RowsById[target.Row];
+        var column = alignment.ColumnsById[target.Column];
+        var address = new Address(row.Positions[side], column.Positions[side]);
+        if (address.Row == 0 || address.Column == 0 || alignment.Data[side] is not { } sheet) return;
+        e.Handled = true;
+        if (!history.CanEdit(side))
+        {
+            Report(new InvalidOperationException("写入目标与其他输入指向同一个文件。"));
+            return;
+        }
+        var original = sheet.Get(address.Row, address.Column);
+        var role = side == Side.Mine ? MineRole : TheirRole;
+        if (Dialogs.EditCell(this, $"{role} · {sheet.Name} · {address}", original) is not { } value ||
+            value == original) return;
+        await StageChange(item, side, operation => operation.Edit(item.Match, target.Row, target.Column, value));
     }
 
     private static ChangeTarget? MergeTarget(SheetAlignment sheet, DependencyObject clicked)
@@ -122,10 +146,8 @@ public partial class MainWindow
             ChangeScope.Column => "（删除该列）",
             _ => "（删除工作表）"
         } : "";
-        var output = Destination(destination);
         string? blocked = null;
-        if (SamePath(files[source]!.Path, output.Path) ||
-            files.Base is { } original && SamePath(original.Path, output.Path))
+        if (!history!.CanEdit(destination))
             blocked = "输入和目标指向同一文件，无法执行此合并。";
         else if (target.Scope != ChangeScope.Sheet && (sourceSheet is null || targetSheet is null))
             blocked = "请先合并整张工作表。";
@@ -146,35 +168,54 @@ public partial class MainWindow
         {
             Header = $"{action}到{targetName}{suffix}",
             IsEnabled = blocked is null,
-            ToolTip = blocked ?? $"自动写回 {output.Path}"
+            ToolTip = blocked ?? $"点击顶部「保存」后写入 {history.TargetPath(destination)}"
         };
         ToolTipService.SetShowOnDisabled(option, true);
-        option.Click += async (_, _) => await MergeInto(item, target, source, destination);
+        option.Click += async (_, _) => await StageChange(item, destination,
+            operation => operation.Take(item.Match, target, source));
         return option;
     }
 
-    private SaveTarget Destination(Side side)
+    private async Task StageChange(SheetItem item, Side destination, Action<MergeSession> change)
     {
-        var input = files[side]!;
-        if (side == Side.Mine && svnTarget is { } output && !SamePath(output.Path, input.Path)) return output;
-        return new(input.Path, input.Version);
-    }
-
-    private static bool SamePath(string left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
-
-    private async Task MergeInto(SheetItem item, ChangeTarget target, Side source, Side destination)
-    {
-        if (work is not null || !sheets.Contains(item)) return;
-        await Busy("正在合并并保存…", async token =>
+        if (work is not null || history is not { } session || !sheets.Contains(item)) return;
+        await Busy("正在应用改动…", async token =>
         {
             if (sheets.Any(sheet => sheet.Alignment is null)) await LoadAll(token);
-            var output = Destination(destination);
             var operation = new MergeSession(destination, false);
             foreach (var sheet in sheets) operation.Register(sheet.Alignment!);
-            operation.Take(item.Match, target, source);
-            if (await Task.Run(() => history.Apply(files, operation, output, token), token))
-                await RefreshAfterWrite(destination, item.Match.Name, $"已保存 {output.Path}");
+            change(operation);
+            if (await Task.Run(() => session.Apply(operation, token), token))
+                await RefreshAfterEdit("已修改，等待保存");
+        }, allowSheetSelection: true);
+    }
+
+    private async void OnSave(object sender, RoutedEventArgs e) => await SaveChanges();
+
+    private async Task<bool> SaveChanges()
+    {
+        if (work is not null || history is not { HasChanges: true } session) return false;
+        var sides = session.IsDirty(Side.Mine) && session.IsDirty(Side.Theirs) ? "两侧" :
+            session.IsDirty(Side.Mine) ? MineRole : TheirRole;
+        var saved = false;
+        await Busy("正在保存工作簿…", async token =>
+        {
+            await Task.Run(() => session.Save(token), token);
+            saved = true;
+            savedMergeComplete = svnTarget is not null && session.HasSavedOutput &&
+                sheets.All(item => item.Alignment is not null) &&
+                threeWayReview?.Results.Any(result => result.Conflicts.Count > 0) == false;
+            StatusText.Text = $"已保存{sides}工作簿";
+            StatusText.ToolTip = null;
         });
+        return saved;
+    }
+
+    private async Task<Dialogs.UnsavedChoice> ConfirmUnsaved(string action)
+    {
+        var choice = Dialogs.ConfirmUnsaved(this, action);
+        return choice == Dialogs.UnsavedChoice.Save && !await SaveChanges()
+            ? Dialogs.UnsavedChoice.Cancel : choice;
     }
 
     private async void OnUndo(object sender, RoutedEventArgs e) => await ApplyHistory(backwards: true);
@@ -182,33 +223,54 @@ public partial class MainWindow
 
     private async Task ApplyHistory(bool backwards)
     {
-        if (work is not null || !(backwards ? history.CanUndo : history.CanRedo)) return;
-        var selected = current?.Match.Name;
+        if (work is not null || history is not { } session || !(backwards ? session.CanUndo : session.CanRedo)) return;
         var label = backwards ? "撤销" : "恢复";
-        await Busy($"正在{label}并写回文件…", async token =>
+        await Busy($"正在{label}…", async _ =>
         {
-            var side = await Task.Run(() => backwards ? history.Undo(token) : history.Redo(token), token);
-            if (side is { } changed)
-                await RefreshAfterWrite(changed, selected, $"已{label}并写回文件");
-        });
+            if ((backwards ? session.Undo() : session.Redo()) is not null)
+                await RefreshAfterEdit($"已{label}");
+        }, allowSheetSelection: true);
     }
 
-    private async Task RefreshAfterWrite(Side changed, string? preferredSheet, string status)
+    private async Task RefreshAfterEdit(string status)
     {
-        var path = changed == Side.Mine ? mineInputPath! : files.Theirs!.Path;
-        if (changed == Side.Mine && svnTarget is { } output && history.HasApplied(output.Path)) path = output.Path;
-        var horizontal = MineGrid.Viewer?.HorizontalOffset ?? 0;
-        var vertical = MineGrid.Viewer?.VerticalOffset ?? 0;
-        // A completed disk write must be reflected in the window even if cancellation arrives during refresh.
-        files = files.With(changed, await Task.Run(() => new WorkbookFile(path)));
-        await ReloadComparison(preferredSheet, CancellationToken.None);
-        if (current?.Match.Name == preferredSheet)
+        var session = history!;
+        var sources = session.Files;
+        // Keep the current view live until every sheet has a completed comparison.
+        var (compared, review) = await Task.Run(() => CompareSheets(sources, session.Inputs, CancellationToken.None));
+        var selected = current;
+        var oldGrid = MineGrid;
+        var oldRows = oldGrid.ItemsSource;
+        var horizontal = oldGrid.Viewer?.HorizontalOffset ?? 0;
+        var vertical = oldGrid.Viewer?.VerticalOffset ?? 0;
+        var previous = sheets.ToDictionary(item => item.SourceNames);
+        files = sources;
+        threeWayReview = review;
+        sheets = compared.Select(updated =>
         {
-            await Dispatcher.InvokeAsync(() =>
+            if (!previous.TryGetValue(updated.SourceNames, out var item)) return updated;
+            item.SetComparison(updated.Comparison!, review?.Get(updated.Match));
+            return item;
+        }).ToList();
+        var next = selected is not null && !sheets.Contains(selected)
+            ? sheets.FirstOrDefault(item => item.Match.Name == selected.Match.Name) : selected;
+        RefreshSheetList(next);
+
+        if (next is not null && current == next &&
+            (oldGrid != MineGrid || !ReferenceEquals(oldRows, MineGrid.ItemsSource)))
+        {
+            syncingScroll = true;
+            try
             {
-                MineGrid.Viewer?.ScrollToHorizontalOffset(horizontal);
-                MineGrid.Viewer?.ScrollToVerticalOffset(vertical);
-            }, System.Windows.Threading.DispatcherPriority.Loaded);
+                UpdateLayout();
+                foreach (var viewer in new[] { MineGrid.Viewer, TheirsGrid.Viewer })
+                {
+                    viewer?.ScrollToHorizontalOffset(horizontal);
+                    viewer?.ScrollToVerticalOffset(vertical);
+                }
+                UpdateLayout();
+            }
+            finally { syncingScroll = false; }
         }
         StatusText.Text = status;
     }

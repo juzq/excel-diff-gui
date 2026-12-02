@@ -328,81 +328,148 @@ public sealed class WorkbookTests
     }
 
     [Fact]
-    public void UndoAndRedoRestoreBothFilesInChronologicalOrder()
+    public void StagesAcrossWorkbooksAndSheetsAndTracksTheSavedRevision()
     {
         using var temp = new WorkArea("双向历史");
-        using var history = new WorkbookHistory();
         var headers = new[] { T("id"), T("award") };
-        var left = Create(temp.File("左侧.xlsx"), [Grid("任务", headers, [N(1), N(25)], [N(2), N(55)])]);
-        var right = Create(temp.File("右侧.xlsx"), [Grid("任务", headers, [N(1), N(40)], [N(2), N(60)])]);
+        var left = Create(temp.File("左侧.xlsx"), [Grid("任务", headers, [N(1), N(25)]),
+            Grid("奖励", headers, [N(1), N(55)])]);
+        var right = Create(temp.File("右侧.xlsx"), [Grid("任务", headers, [N(1), N(40)]),
+            Grid("奖励", headers, [N(1), N(60)])]);
+        using var history = new WorkbookHistory(new(null, new(left), new(right)));
         var initialLeft = FileVersion.Read(left);
         var initialRight = FileVersion.Read(right);
 
-        Apply(Side.Theirs, 2);
-        var editedRight = FileVersion.Read(right);
-        Assert.Equal(N(25), new WorkbookFile(right).Sheets[0].Load().Get(2, 2));
-        Apply(Side.Mine, 3);
-        var editedLeft = FileVersion.Read(left);
-        Assert.Equal(N(60), new WorkbookFile(left).Sheets[0].Load().Get(3, 2));
-        Assert.Equal(editedRight, FileVersion.Read(right));
-
-        using (File.Open(left, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-            Assert.ThrowsAny<IOException>(() => history.Undo());
-        Assert.False(history.CanRedo);
-        Assert.Equal(editedLeft, FileVersion.Read(left));
-        Assert.Equal(Side.Mine, history.Undo());
+        StageCell(history, Side.Theirs, "任务", N(35));
+        StageCell(history, Side.Mine, "奖励", N(65));
+        StageCell(history, Side.Mine, "任务", null);
+        Assert.Equal(N(35), ReadCell(history.Files.Mine!, "任务"));
+        Assert.Equal(N(65), ReadCell(history.Files.Mine!, "奖励"));
+        Assert.Equal(N(35), ReadCell(history.Files.Theirs!, "任务"));
         Assert.Equal(initialLeft, FileVersion.Read(left));
-        Assert.Equal(Side.Theirs, history.Undo());
         Assert.Equal(initialRight, FileVersion.Read(right));
-        Assert.False(history.CanUndo);
-        Assert.Equal(Side.Theirs, history.Redo());
-        Assert.Equal(editedRight, FileVersion.Read(right));
-        Assert.Equal(Side.Mine, history.Redo());
-        Assert.Equal(editedLeft, FileVersion.Read(left));
-        Assert.False(history.CanRedo);
-        history.Undo();
-        Apply(Side.Theirs, 3);
-        Assert.False(history.CanRedo);
-        Assert.Equal(N(55), new WorkbookFile(right).Sheets[0].Load().Get(3, 2));
 
-        void Apply(Side destination, int rowNumber)
-        {
-            var files = new BySide<WorkbookFile?>(null, new(left), new(right));
-            var match = new SheetMatch(new(null, files.Mine!.Sheets[0], files.Theirs!.Sheets[0]));
-            var alignment = new SheetAlignment(match);
-            var merge = new MergeSession(destination, false);
-            merge.Register(alignment);
-            var row = alignment.Rows.Single(item => item.Positions[destination] == rowNumber);
-            merge.Take(match, new(ChangeScope.Cell, row.Id, 2), destination == Side.Mine ? Side.Theirs : Side.Mine);
-            var target = files[destination]!;
-            Assert.True(history.Apply(files, merge, new(target.Path, target.Version)));
-        }
+        Assert.Equal(Side.Mine, history.Undo());
+        Assert.Equal(N(25), ReadCell(history.Files.Mine!, "任务"));
+        Assert.Equal(Side.Mine, history.Undo());
+        Assert.False(history.IsDirty(Side.Mine));
+        Assert.Equal(Side.Theirs, history.Undo());
+        Assert.False(history.CanUndo);
+        Assert.False(history.HasChanges);
+        Assert.Equal(Side.Theirs, history.Redo());
+        Assert.Equal(Side.Mine, history.Redo());
+        Assert.Equal(Side.Mine, history.Redo());
+        Assert.False(history.CanRedo);
+
+        history.Save();
+        Assert.False(history.HasChanges);
+        Assert.Equal(N(35), ReadCell(new(left), "任务"));
+        Assert.Equal(N(65), ReadCell(new(left), "奖励"));
+        Assert.Equal(N(35), ReadCell(new(right), "任务"));
+        var savedLeft = FileVersion.Read(left);
+        Assert.Equal(Side.Mine, history.Undo());
+        Assert.True(history.IsDirty(Side.Mine));
+        Assert.False(history.IsDirty(Side.Theirs));
+        Assert.Equal(savedLeft, FileVersion.Read(left));
+        Assert.Equal(Side.Mine, history.Redo());
+        Assert.False(history.HasChanges);
+
+        Assert.Equal(Side.Mine, history.Undo());
+        Assert.Equal(Side.Mine, history.Undo());
+        history.Save();
+        Assert.Equal(initialLeft, FileVersion.Read(left));
+        Assert.False(history.HasChanges);
+        StageCell(history, Side.Theirs, "奖励", F("B2+1"));
+        Assert.False(history.CanRedo);
+        Assert.Equal(F("B2+1"), ReadCell(history.Files.Theirs!, "奖励"));
+        Assert.Equal(N(60), ReadCell(new(right), "奖励"));
     }
 
     [Fact]
-    public void UndoAnInitiallyAbsentMergeOutputAndRejectExternalReplacement()
+    public void RollsBackBothTargetsOnSaveFailureAndKeepsPendingEdits()
     {
-        using var temp = new WorkArea("新文件历史");
-        using var history = new WorkbookHistory();
+        using var temp = new WorkArea("批量保存失败");
         var sheet = Grid("任务", [T("id"), T("award")], [N(1), N(25)]);
-        var draft = Create(temp.File("底稿.xlsx"), [sheet]);
-        var plan = Session(null, draft, draft);
-        var output = temp.File("结果.xlsx");
-        Assert.True(history.Apply(plan.Files, plan.Merge, new(output, null)));
-        var written = FileVersion.Read(output);
-        Assert.True(history.HasApplied(output));
-        Assert.Equal(Side.Mine, history.Undo());
-        Assert.False(File.Exists(output));
-        Assert.False(history.HasApplied(output));
-        Assert.Equal(Side.Mine, history.Redo());
-        Assert.Equal(written, FileVersion.Read(output));
+        var left = Create(temp.File("左侧.xlsx"), [sheet]);
+        var right = Create(temp.File("右侧.xlsx"), [sheet]);
+        var initialLeft = FileVersion.Read(left);
+        var initialRight = FileVersion.Read(right);
+        using var history = new WorkbookHistory(new(null, new(left), new(right)));
+        StageCell(history, Side.Mine, "任务", N(40));
+        StageCell(history, Side.Theirs, "任务", N(50));
 
-        Create(output, [Grid("任务", [T("id"), T("award")], [N(1), N(90)])]);
-        var external = FileVersion.Read(output);
-        Assert.ThrowsAny<IOException>(() => history.Undo());
-        Assert.Equal(external, FileVersion.Read(output));
-        Assert.True(history.CanUndo);
-        Assert.False(history.CanRedo);
+        // Windows allows preflight reads but denies replacing the second target.
+        using (File.Open(right, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.ThrowsAny<IOException>(() => history.Save());
+        Assert.Equal(initialLeft, FileVersion.Read(left));
+        Assert.Equal(initialRight, FileVersion.Read(right));
+        Assert.True(history.HasChanges);
+        Assert.Equal(N(40), ReadCell(history.Files.Mine!, "任务"));
+        Assert.Equal(N(50), ReadCell(history.Files.Theirs!, "任务"));
+        Assert.Empty(Directory.GetFiles(temp.Root, ".exceldiff-*"));
+
+        history.Save();
+        Assert.False(history.HasChanges);
+        Assert.Equal(N(40), ReadCell(new(left), "任务"));
+        Assert.Equal(N(50), ReadCell(new(right), "任务"));
+
+        StageCell(history, Side.Mine, "任务", N(60));
+        File.Copy(right, left, overwrite: true);
+        var external = FileVersion.Read(left);
+        Assert.ThrowsAny<IOException>(() => history.Save());
+        Assert.Equal(external, FileVersion.Read(left));
+        Assert.Equal(N(60), ReadCell(history.Files.Mine!, "任务"));
+        Assert.True(history.HasChanges);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PreservesTheInitialVersionOfTheSeparateMergeOutput(bool outputExists)
+    {
+        using var temp = new WorkArea(outputExists ? "已有合并目标" : "新建合并目标");
+        var sheet = Grid("任务", [T("id"), T("award")], [N(1), N(25)]);
+        var mine = Create(temp.File("我的版本.xlsx"), [sheet]);
+        var theirs = Create(temp.File("对方版本.xlsx"), [sheet]);
+        var output = temp.File("结果.xlsx");
+        if (outputExists) File.WriteAllText(output, "existing output");
+        var baseline = SaveTarget.Capture(output);
+        var initialMine = FileVersion.Read(mine);
+        using var history = new WorkbookHistory(new(null, new(mine), new(theirs)), baseline);
+        StageCell(history, Side.Mine, "任务", N(80));
+        Assert.Equal(baseline, SaveTarget.Capture(output));
+        history.Save();
+        Assert.Equal(N(80), ReadCell(new(output), "任务"));
+        Assert.Equal(initialMine, FileVersion.Read(mine));
+        Assert.True(history.HasSavedOutput);
+        Assert.Equal(Side.Mine, history.Undo());
+        Assert.Equal(N(25), ReadCell(history.Files.Mine!, "任务"));
+        history.Save();
+        Assert.Equal(baseline, SaveTarget.Capture(output));
+        Assert.False(history.HasSavedOutput);
+        Assert.Equal(Side.Mine, history.Redo());
+        Assert.True(history.HasChanges);
+        history.Save();
+        Assert.Equal(N(80), ReadCell(new(output), "任务"));
+    }
+
+    private static CellValue ReadCell(WorkbookFile workbook, string sheetName) =>
+        workbook.Sheets.Single(sheet => sheet.Name == sheetName).Load().Get(2, 2);
+
+    private static void StageCell(WorkbookHistory history, Side side, string sheetName, CellValue? value)
+    {
+        var merge = new MergeSession(side, false);
+        foreach (var match in SheetMatch.Match(history.Files.Select<IReadOnlyList<SheetSource>>(file => file?.Sheets ?? [])))
+        {
+            var alignment = new SheetAlignment(match);
+            merge.Register(alignment);
+            if (match.Name != sheetName) continue;
+            var row = alignment.Rows.Single(item => item.Positions[side] == 2);
+            var column = alignment.Columns.Single(item => item.Positions[side] == 2);
+            if (value is { } manual) merge.Edit(match, row.Id, column.Id, manual);
+            else merge.Take(match, new(ChangeScope.Cell, row.Id, column.Id), side == Side.Mine ? Side.Theirs : Side.Mine);
+        }
+        Assert.True(history.Apply(merge));
     }
 
     private static void Validate(SpreadsheetDocument document)

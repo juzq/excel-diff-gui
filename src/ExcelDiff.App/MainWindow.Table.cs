@@ -41,7 +41,7 @@ public partial class MainWindow
         var comparison = current?.Comparison;
         var result = current is null ? null : threeWayReview?.Get(current.Match);
         var filter = CurrentFilter;
-        var grids = comparison is null ? emptyGrids : GetSheetGrids(comparison.Alignment);
+        var grids = comparison is null ? emptyGrids : GetSheetGrids(current!, comparison.Alignment);
         var switchGrids = displayedGrids != grids;
         var rebuildRows = grids.Filter != filter || !ReferenceEquals(grids.Result, result);
         if (!switchGrids && !rebuildRows && !selectTarget) return;
@@ -50,6 +50,7 @@ public partial class MainWindow
         syncingScroll = true;
         try
         {
+            var replacedRows = false;
             if (switchGrids || rebuildRows)
             {
                 var alignment = comparison?.Alignment;
@@ -65,8 +66,12 @@ public partial class MainWindow
                 if (rebuildRows && comparison is not null)
                 {
                     var rows = VisibleRows(comparison, result, filter);
-                    grids.Mine.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Mine, result)).ToArray();
-                    grids.Theirs.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Theirs, result)).ToArray();
+                    replacedRows = !RefreshRowsInPlace(grids, comparison.Alignment, rows, result);
+                    if (replacedRows)
+                    {
+                        grids.Mine.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Mine, result)).ToArray();
+                        grids.Theirs.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Theirs, result)).ToArray();
+                    }
                     if (selectedRow != 0 && rows.All(row => row.Id != selectedRow))
                     {
                         selectedRow = 0;
@@ -87,7 +92,7 @@ public partial class MainWindow
                     grid.SelectedCells.Clear();
                 }
             }
-            else
+            else if (replacedRows || selectTarget || switchGrids)
                 SelectGridCells(scroll: selectedRow > 0, focus: null);
         }
         finally
@@ -99,19 +104,56 @@ public partial class MainWindow
         }
     }
 
-    private SheetGrids GetSheetGrids(SheetAlignment alignment)
+    private SheetGrids GetSheetGrids(SheetItem item, SheetAlignment alignment)
     {
-        var index = sheetGrids.FindIndex(grids => grids.Alignment == alignment);
-        var grids = index >= 0 ? sheetGrids[index] : CreateSheetGrids(alignment);
+        var index = sheetGrids.FindIndex(grids => grids.Item == item && (grids.Alignment == alignment ||
+            grids.Alignment!.Columns.SequenceEqual(alignment.Columns)));
+        var grids = index >= 0 ? sheetGrids[index] : CreateSheetGrids(alignment, item);
         if (index >= 0) sheetGrids.RemoveAt(index);
+        if (grids.Alignment != alignment)
+        {
+            grids.Alignment = alignment;
+            grids.Filter = null;
+        }
         sheetGrids.Add(grids);
         return grids;
     }
 
-    private SheetGrids CreateSheetGrids(SheetAlignment? alignment)
+    private static bool RefreshRowsInPlace(SheetGrids grids, SheetAlignment alignment,
+        IReadOnlyList<RowMatch> rows, ResultSheet? result)
+    {
+        if (grids.Mine.ItemsSource is not GridRow[] mine || grids.Theirs.ItemsSource is not GridRow[] theirs ||
+            mine.Length != rows.Count) return false;
+        for (var index = 0; index < rows.Count; index++)
+        {
+            var previous = mine[index].Row;
+            if (previous.Id != rows[index].Id || previous.Positions != rows[index].Positions) return false;
+        }
+        for (var index = 0; index < rows.Count; index++)
+        {
+            mine[index].Update(alignment, rows[index], result);
+            theirs[index].Update(alignment, rows[index], result);
+        }
+        RefreshVisibleCells(grids.Mine);
+        RefreshVisibleCells(grids.Theirs);
+        return true;
+    }
+
+    private static void RefreshVisibleCells(DependencyObject element)
+    {
+        if (element is ComparisonCellText text)
+        {
+            text.Refresh();
+            return;
+        }
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(element); index++)
+            RefreshVisibleCells(VisualTreeHelper.GetChild(element, index));
+    }
+
+    private SheetGrids CreateSheetGrids(SheetAlignment? alignment, SheetItem? item = null)
     {
         var style = (Style)FindResource(typeof(DataGrid));
-        return new(alignment, CreateGrid(Side.Mine), CreateGrid(Side.Theirs));
+        return new(item, alignment, CreateGrid(Side.Mine), CreateGrid(Side.Theirs));
 
         ComparisonGrid CreateGrid(Side side)
         {
@@ -119,6 +161,7 @@ public partial class MainWindow
             if (alignment is not null) SetColumns(grid, alignment.Columns, side);
             grid.Loaded += OnGridLoaded;
             grid.CurrentCellChanged += OnCurrentCell;
+            grid.PreviewMouseLeftButtonDown += OnEditCell;
             grid.PreviewMouseRightButtonUp += OnMergeMenu;
             return grid;
         }
@@ -273,6 +316,8 @@ public partial class MainWindow
             // A recycled cell can disconnect its old text element after preparing new content.
             if (ReferenceEquals(cell.Content, this)) UpdateContent(e.NewValue);
         }
+
+        public void Refresh() => UpdateContent(cell.DataContext);
 
         private void UpdateContent(object? item)
         {
@@ -433,9 +478,10 @@ public partial class MainWindow
         public ScrollViewer? Viewer { get; set; }
     }
 
-    private sealed class SheetGrids(SheetAlignment? alignment, ComparisonGrid mine, ComparisonGrid theirs)
+    private sealed class SheetGrids(SheetItem? item, SheetAlignment? alignment, ComparisonGrid mine, ComparisonGrid theirs)
     {
-        public SheetAlignment? Alignment { get; } = alignment;
+        public SheetItem? Item { get; } = item;
+        public SheetAlignment? Alignment { get; set; } = alignment;
         public ComparisonGrid Mine { get; } = mine;
         public ComparisonGrid Theirs { get; } = theirs;
         public Filter? Filter { get; set; }
@@ -467,6 +513,13 @@ public partial class MainWindow
         public string Number => Position(row.Positions[side]);
         public string RowTip => (row.Issue is null ? "" : row.Issue + " · ") +
             $"原版 {Position(row.Positions.Base)} / 左侧 {Position(row.Positions.Mine)} / 右侧 {Position(row.Positions.Theirs)} · 右键合并该行";
+
+        public void Update(SheetAlignment nextAlignment, RowMatch nextRow, ResultSheet? nextResult)
+        {
+            alignment = nextAlignment;
+            row = nextRow;
+            result = nextResult;
+        }
 
         public GridCell GetCell(int columnIndex)
         {

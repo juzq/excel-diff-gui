@@ -6,6 +6,50 @@ namespace ExcelDiff.App;
 
 internal static class Dialogs
 {
+    internal enum UnsavedChoice { Save, Discard, Cancel }
+
+    internal static UnsavedChoice ConfirmUnsaved(Window owner, string action)
+    {
+        var dialog = new Form(owner, "有未保存的改动", 460, 225);
+        dialog.Hint($"请选择保存或放弃当前改动后{action}。");
+        var choice = UnsavedChoice.Cancel;
+        var discard = new Button { Content = "放弃改动", Padding = new(12, 5, 12, 5), Margin = new(0, 0, 8, 0) };
+        discard.Click += (_, _) =>
+        {
+            choice = UnsavedChoice.Discard;
+            dialog.DialogResult = false;
+        };
+        dialog.Finish("保存", () => choice = UnsavedChoice.Save, discard);
+        dialog.ShowDialog();
+        return choice;
+    }
+
+    internal static CellValue? EditCell(Window owner, string location, CellValue original)
+    {
+        var dialog = new Form(owner, "修改单元格", 560, 285);
+        dialog.Hint(location);
+        var editor = new TextBox
+        {
+            Text = original.EditText,
+            AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            MinHeight = 82, Padding = new(7)
+        };
+        dialog.Fields.Children.Add(editor);
+        dialog.Hint("以 = 开头输入公式，以英文单引号开头保留为文本。清空内容可将单元格设为空白。");
+        dialog.ContentRendered += (_, _) =>
+        {
+            editor.Focus();
+            editor.SelectAll();
+        };
+        CellValue value = original;
+        dialog.Finish("应用", () =>
+        {
+            if (editor.Text != original.EditText) value = CellValue.ParseEdit(editor.Text);
+        });
+        return dialog.ShowDialog() == true ? value : null;
+    }
+
     internal static BySide<SheetSource?>? PairSheets(Window owner, IReadOnlyList<SheetMatch> matches, SheetMatch? current,
         bool threeWay)
     {
@@ -190,7 +234,7 @@ internal static class Dialogs
             Margin = new(0, 5, 0, 8)
         });
 
-        public void Finish(string done, Action action)
+        public void Finish(string done, Action action, Button? secondary = null)
         {
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new(0, 12, 0, 0) };
             DockPanel.SetDock(buttons, Dock.Bottom);
@@ -203,9 +247,13 @@ internal static class Dialogs
             accept.Click += (_, _) =>
             {
                 try { action(); DialogResult = true; }
-                catch (ArgumentException error) { MessageBox.Show(this, error.Message, Title, MessageBoxButton.OK, MessageBoxImage.Warning); }
+                catch (Exception error) when (error is ArgumentException or FormatException)
+                {
+                    MessageBox.Show(this, error.Message, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             };
             buttons.Children.Add(cancel);
+            if (secondary is not null) buttons.Children.Add(secondary);
             buttons.Children.Add(accept);
             container.Children.Add(buttons);
             container.Children.Add(new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = Fields });

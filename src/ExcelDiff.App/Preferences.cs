@@ -23,11 +23,11 @@ internal sealed class Preferences
     public void Put(BySide<WorkbookFile?> files, SheetMatch sheet, MatchRules rules) =>
         Write(RulePath(files, sheet), new StoredRule(Fingerprint(sheet, rules.HeaderRows, default), rules));
 
-    public List<SheetMatch> MatchSheets(BySide<WorkbookFile?> files)
+    public List<SheetMatch> MatchSheets(BySide<WorkbookFile?> files, BySide<WorkbookFile?> inputs)
     {
         var sources = files.Select<IReadOnlyList<SheetSource>>(file => file?.Sheets ?? []);
         var matches = SheetMatch.Match(sources);
-        var saved = Read<BySide<string?>[]>(SheetPath(files));
+        var saved = Read<BySide<string?>[]>(SheetPath(inputs));
         if (saved is null) return matches;
         foreach (var names in saved)
         {
