@@ -8,9 +8,11 @@ internal static class Dialogs
 {
     internal enum UnsavedChoice { Save, Discard, Cancel }
 
-    internal static UnsavedChoice ConfirmUnsaved(Window owner, string action)
+    internal static UnsavedChoice ConfirmUnsaved(Window owner, string action, IReadOnlyList<string>? temporaryPaths = null)
     {
-        var dialog = new Form(owner, "有未保存的改动", 460, 225);
+        var warn = temporaryPaths is { Count: > 0 };
+        var dialog = warn ? TemporaryFilesDialog(owner, "疑似临时文件 · 有未保存的改动", temporaryPaths!) :
+            new Form(owner, "有未保存的改动", 460, 225);
         dialog.Hint($"请选择保存或放弃当前改动后{action}。");
         var choice = UnsavedChoice.Cancel;
         var discard = new Button { Content = "放弃改动", Padding = new(12, 5, 12, 5), Margin = new(0, 0, 8, 0) };
@@ -19,9 +21,24 @@ internal static class Dialogs
             choice = UnsavedChoice.Discard;
             dialog.DialogResult = false;
         };
-        dialog.Finish("保存", () => choice = UnsavedChoice.Save, discard);
+        dialog.Finish(warn ? "继续保存" : "保存", () => choice = UnsavedChoice.Save, discard, defaultToCancel: warn);
         dialog.ShowDialog();
         return choice;
+    }
+
+    internal static bool ConfirmTemporaryFiles(Window owner, IReadOnlyList<string> paths, string proceed)
+    {
+        var dialog = TemporaryFilesDialog(owner, "疑似临时文件", paths);
+        dialog.Finish(proceed, () => { }, defaultToCancel: true);
+        return dialog.ShowDialog() == true;
+    }
+
+    private static Form TemporaryFilesDialog(Window owner, string title, IReadOnlyList<string> paths)
+    {
+        var dialog = new Form(owner, title, 560, 300);
+        dialog.Hint("以下文件位于 Windows 临时目录，疑似是临时文件，随时可能被系统或来源程序清理。即使保存，改动也可能丢失。");
+        foreach (var path in paths) dialog.Hint(path);
+        return dialog;
     }
 
     internal static CellValue? EditCell(Window owner, string location, CellValue original)
@@ -234,14 +251,18 @@ internal static class Dialogs
             Margin = new(0, 5, 0, 8)
         });
 
-        public void Finish(string done, Action action, Button? secondary = null)
+        public void Finish(string done, Action action, Button? secondary = null, bool defaultToCancel = false)
         {
             var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new(0, 12, 0, 0) };
             DockPanel.SetDock(buttons, Dock.Bottom);
-            var cancel = new Button { Content = "取消", IsCancel = true, Padding = new(12, 5, 12, 5), Margin = new(0, 0, 8, 0) };
+            var cancel = new Button
+            {
+                Content = "取消", IsCancel = true, IsDefault = defaultToCancel,
+                Padding = new(12, 5, 12, 5), Margin = new(0, 0, 8, 0)
+            };
             var accept = new Button
             {
-                Content = done, IsDefault = true, Padding = new(14, 5, 14, 5), Background = MainWindow.Brush("#00685E"),
+                Content = done, IsDefault = !defaultToCancel, Padding = new(14, 5, 14, 5), Background = MainWindow.Brush("#00685E"),
                 Foreground = System.Windows.Media.Brushes.White
             };
             accept.Click += (_, _) =>

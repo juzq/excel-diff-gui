@@ -1,5 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using ExcelDiff.Core;
@@ -10,6 +12,7 @@ public partial class MainWindow
 {
     // Keep a bounded set of columns realized to avoid rebinding cells during horizontal scrolling.
     private const int NonVirtualizedDataColumnLimit = 32;
+    private const int DeferredVerticalScrollRowThreshold = 1_000;
 
     private bool syncingCells;
     private bool syncingScroll;
@@ -459,6 +462,18 @@ public partial class MainWindow
     {
         if (sender is not ComparisonGrid grid || grid.Viewer is not null || FindViewer(grid) is not { } scroll) return;
         grid.Viewer = scroll;
+        // A thumb drag across a large sheet can trigger a new layout in both panes for each mouse move.
+        scroll.IsDeferredScrollingEnabled = true;
+        CommandManager.AddPreviewCanExecuteHandler(scroll, (_, command) =>
+        {
+            if (command.Command == ScrollBar.DeferScrollToHorizontalOffsetCommand ||
+                command.Command == ScrollBar.DeferScrollToVerticalOffsetCommand &&
+                grid.Items.Count < DeferredVerticalScrollRowThreshold)
+            {
+                command.CanExecute = false;
+                command.Handled = true;
+            }
+        });
         scroll.ScrollChanged += (_, change) =>
         {
             if (syncingScroll || syncingCells || change.OriginalSource != scroll ||

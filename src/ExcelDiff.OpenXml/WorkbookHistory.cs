@@ -29,7 +29,8 @@ public sealed class WorkbookHistory : IDisposable
     public bool CanRedo => redo.Count > 0;
     public bool HasChanges => EditableSides.Any(IsDirty);
     public bool IsDirty(Side side) => current[side]!.Target.Version != saved[side];
-    public bool HasSavedOutput => saved.Mine != targets.Mine!.Expected;
+    public bool HasSavedChanges(Side side) => saved[side] != targets[side]!.Expected;
+    public bool HasSavedOutput => HasSavedChanges(Side.Mine);
     public string TargetPath(Side side) => targets[side]!.Path;
 
     public bool CanEdit(Side side)

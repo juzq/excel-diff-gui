@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -192,9 +193,23 @@ public partial class MainWindow
 
     private async void OnSave(object sender, RoutedEventArgs e) => await SaveChanges();
 
-    private async Task<bool> SaveChanges()
+    private static string[] TemporaryTargets(WorkbookHistory session, bool includeSaved = false)
+    {
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (localAppData.Length == 0) return [];
+        var tempPrefix = Path.Combine(localAppData, "Temp") + Path.DirectorySeparatorChar;
+        return new[] { Side.Mine, Side.Theirs }
+            .Where(side => session.IsDirty(side) || includeSaved && session.HasSavedChanges(side))
+            .Select(session.TargetPath)
+            .Where(path => path.StartsWith(tempPrefix, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+    }
+
+    private async Task<bool> SaveChanges(bool warnAboutTemporaryFiles = true)
     {
         if (work is not null || history is not { HasChanges: true } session) return false;
+        if (warnAboutTemporaryFiles && TemporaryTargets(session) is { Length: > 0 } temporaryPaths &&
+            !Dialogs.ConfirmTemporaryFiles(this, temporaryPaths, "继续保存")) return false;
         var sides = session.IsDirty(Side.Mine) && session.IsDirty(Side.Theirs) ? "两侧" :
             session.IsDirty(Side.Mine) ? MineRole : TheirRole;
         var saved = false;

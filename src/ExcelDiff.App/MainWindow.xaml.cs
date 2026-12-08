@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     private bool selectingSheet;
     private bool externalMerge;
     private bool savedMergeComplete;
+    private bool closingAfterSave;
     private bool closed;
 
     public MainWindow(string[] arguments)
@@ -369,16 +370,30 @@ public partial class MainWindow : Window
             e.Cancel = true;
             return;
         }
-        if (history?.HasChanges == true)
+        if (history is { HasChanges: true } session)
         {
-            var choice = Dialogs.ConfirmUnsaved(this, "退出");
+            var choice = Dialogs.ConfirmUnsaved(this, "退出", TemporaryTargets(session, includeSaved: true));
             if (choice != Dialogs.UnsavedChoice.Discard)
             {
                 e.Cancel = true;
-                if (choice == Dialogs.UnsavedChoice.Save && await SaveChanges())
-                    _ = Dispatcher.BeginInvoke(new Action(Close));
+                if (choice == Dialogs.UnsavedChoice.Save && await SaveChanges(warnAboutTemporaryFiles: false))
+                {
+                    _ = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        closingAfterSave = true;
+                        try { Close(); }
+                        finally { closingAfterSave = false; }
+                    }));
+                }
                 return;
             }
+        }
+        else if (!closingAfterSave && history is { } savedSession &&
+            TemporaryTargets(savedSession, includeSaved: true) is { Length: > 0 } temporaryPaths &&
+            !Dialogs.ConfirmTemporaryFiles(this, temporaryPaths, "继续退出"))
+        {
+            e.Cancel = true;
+            return;
         }
         if (externalMerge && savedMergeComplete) ExitCode = 0;
         history?.Dispose();
