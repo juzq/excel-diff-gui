@@ -1,6 +1,6 @@
 # Excel 对比与合并
 
-在 Windows 上打开两份 .xlsx 查看差异并直接合并。程序默认最大化，完整发布目录中的 **ExcelDiff.exe** 可直接运行。请一起保留该目录内的 DLL 和运行时文件。
+在 Windows 上打开两份 .xlsx 查看差异并直接合并。程序默认最大化。根目录的单文件 **ExcelDiff.exe** 内置运行时，可直接运行。使用 `release` 目录里的版本时，请一并保留该目录内的 DLL 和运行时文件。
 
 ## 独立使用
 
@@ -15,7 +15,7 @@
 
 ## TortoiseSVN
 
-运行 [安装.bat](./安装.bat) 会显示按当前发布位置生成的两个命令。有 TortoiseSVN 时会打开其设置。将命令填入 **外部程序 → 差异查看器 / 合并工具 → 高级**，分别新增或更新 **.xlsx** 专用项。
+运行 [安装.bat](./bin/安装.bat) 会显示按当前发布位置生成的两个命令。有 TortoiseSVN 时会打开其设置。将命令填入 **外部程序 → 差异查看器 / 合并工具 → 高级**，分别新增或更新 **.xlsx** 专用项。
 
 ```text
 "C:\Tools\ExcelDiff\ExcelDiff.exe" diff --left %base --right %mine
@@ -29,11 +29,11 @@
 
 ## 源码构建
 
-需要 Windows x64 和 .NET 10 SDK。清理工作区时可以删除 `tmp`，其中保存项目中间文件和测试输出。
+需要 Windows x64 和 .NET 10 SDK。双击 [bin/build_exe.bat](./bin/build_exe.bat) 构建单文件版，成功后会更新仓库根目录的 `ExcelDiff.exe`，窗口会停留以便查看结果。清理工作区时可以删除 `tmp`，其中保存项目中间文件和测试输出。
 
 ```powershell
 dotnet test .\ExcelDiff.slnx
 dotnet publish .\src\ExcelDiff.App -c Release -r win-x64 --self-contained true -o .\release
 ```
 
-真实配置表用例可以通过环境变量 `EXCELDIFF_REAL_MINE` 和 `EXCELDIFF_REAL_THEIRS` 指定输入。验收结果见 [首版验收记录](./首版验收记录.md)。
+真实配置表用例可以通过环境变量 `EXCELDIFF_REAL_MINE` 和 `EXCELDIFF_REAL_THEIRS` 指定输入。验收结果见 [首版验收记录](./docs/首版验收记录.md)。
