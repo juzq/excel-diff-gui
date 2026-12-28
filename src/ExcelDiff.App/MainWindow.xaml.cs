@@ -435,6 +435,7 @@ public partial class MainWindow : Window
     {
         public SheetAlignment Alignment { get; }
         public IReadOnlySet<int> ChangedRows { get; }
+        public IReadOnlySet<int> ChangedColumns { get; }
         public int ChangedDataRowCount { get; }
         public int KeyIssueCount { get; }
         public bool HasContentChanges { get; }
@@ -443,16 +444,42 @@ public partial class MainWindow : Window
         {
             Alignment = alignment;
             var changedRows = new HashSet<int>();
+            var changedColumns = new HashSet<int>();
             foreach (var row in alignment.Rows)
             {
                 token.ThrowIfCancellationRequested();
                 if (row.Issue is not null) KeyIssueCount++;
-                if (!alignment.RowChanged(row, Side.Mine, Side.Theirs)) continue;
-                changedRows.Add(row.Id);
-                if (!row.IsHeader) ChangedDataRowCount++;
+                if ((row.Positions.Mine > 0) != (row.Positions.Theirs > 0)) changedRows.Add(row.Id);
             }
+            foreach (var column in alignment.Columns)
+                if ((column.Positions.Mine > 0) != (column.Positions.Theirs > 0)) changedColumns.Add(column.Id);
+
+            if (alignment.Data.Mine is { } mine && alignment.Data.Theirs is { } theirs)
+            {
+                CompareCells(Side.Mine, Side.Theirs, mine, theirs);
+                CompareCells(Side.Theirs, Side.Mine, theirs, mine);
+            }
+
             ChangedRows = changedRows;
+            ChangedColumns = changedColumns;
+            ChangedDataRowCount = changedRows.Count(id => !alignment.RowsById[id].IsHeader);
             HasContentChanges = changedRows.Count > 0 || alignment.SheetStructureChanged(Side.Mine, Side.Theirs);
+
+            void CompareCells(Side side, Side other, SheetData sheet, SheetData otherSheet)
+            {
+                var rows = alignment.Rows.Where(row => row.Positions[side] > 0).ToDictionary(row => row.Positions[side]);
+                var columns = alignment.Columns.Where(column => column.Positions[side] > 0)
+                    .ToDictionary(column => column.Positions[side]);
+                foreach (var (address, value) in sheet.Cells)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!rows.TryGetValue(address.Row, out var row) || !columns.TryGetValue(address.Column, out var column)) continue;
+                    var otherValue = otherSheet.Get(row.Positions[other], column.Positions[other]);
+                    if (value == otherValue) continue;
+                    changedRows.Add(row.Id);
+                    changedColumns.Add(column.Id);
+                }
+            }
         }
     }
 

@@ -63,8 +63,8 @@ public partial class MainWindow
 
     private void OnMergeMenu(object sender, MouseButtonEventArgs e)
     {
-        if (work is not null || sender is not DataGrid grid || current is not { Alignment: { } alignment } item ||
-            e.OriginalSource is not DependencyObject clicked || MergeTarget(alignment, clicked) is not { } target) return;
+        if (work is not null || sender is not DataGrid grid || current is not { Alignment: not null } item ||
+            e.OriginalSource is not DependencyObject clicked || MergeTarget(clicked) is not { } target) return;
         var source = grid == MineGrid ? Side.Mine : Side.Theirs;
         var menu = new ContextMenu { PlacementTarget = grid, Placement = PlacementMode.MousePoint };
         menu.Items.Add(CreateMergeItem(item, target, source));
@@ -76,7 +76,7 @@ public partial class MainWindow
     {
         if (e.ClickCount != 2 || work is not null || history is null || sender is not DataGrid grid ||
             current is not { Alignment: { } alignment } item || e.OriginalSource is not DependencyObject clicked ||
-            MergeTarget(alignment, clicked) is not { Scope: ChangeScope.Cell } target) return;
+            MergeTarget(clicked) is not { Scope: ChangeScope.Cell } target) return;
 
         var side = grid == MineGrid ? Side.Mine : Side.Theirs;
         var row = alignment.RowsById[target.Row];
@@ -96,7 +96,7 @@ public partial class MainWindow
         await StageChange(item, side, operation => operation.Edit(item.Match, target.Row, target.Column, value));
     }
 
-    private static ChangeTarget? MergeTarget(SheetAlignment sheet, DependencyObject clicked)
+    private static ChangeTarget? MergeTarget(DependencyObject clicked)
     {
         for (DependencyObject? element = clicked; element is not null; element = element switch
         {
@@ -106,12 +106,11 @@ public partial class MainWindow
             _ => null
         })
         {
-            if (element is DataGridColumnHeader { Column: { } header })
-                return header.DisplayIndex == 0 ? new(ChangeScope.Sheet) :
-                    new(ChangeScope.Column, Column: sheet.Columns[header.DisplayIndex - 1].Id);
-            if (element is DataGridCell { DataContext: GridRow row, Column: { } cell })
-                return cell.DisplayIndex == 0 ? new(ChangeScope.Row, row.Row.Id) :
-                    new(ChangeScope.Cell, row.Row.Id, sheet.Columns[cell.DisplayIndex - 1].Id);
+            if (element is DataGridColumnHeader { Column: ComparisonColumn header })
+                return header.ColumnId == 0 ? new(ChangeScope.Sheet) : new(ChangeScope.Column, Column: header.ColumnId);
+            if (element is DataGridCell { DataContext: GridRow row, Column: ComparisonColumn cell })
+                return cell.ColumnId == 0 ? new(ChangeScope.Row, row.Row.Id) :
+                    new(ChangeScope.Cell, row.Row.Id, cell.ColumnId);
             if (element is DataGrid) break;
         }
         return null;
@@ -275,16 +274,7 @@ public partial class MainWindow
             (oldGrid != MineGrid || !ReferenceEquals(oldRows, MineGrid.ItemsSource)))
         {
             syncingScroll = true;
-            try
-            {
-                UpdateLayout();
-                foreach (var viewer in new[] { MineGrid.Viewer, TheirsGrid.Viewer })
-                {
-                    viewer?.ScrollToHorizontalOffset(horizontal);
-                    viewer?.ScrollToVerticalOffset(vertical);
-                }
-                UpdateLayout();
-            }
+            try { RestoreScrollPosition(horizontal, vertical); }
             finally { syncingScroll = false; }
         }
         StatusText.Text = status;
@@ -330,7 +320,7 @@ public partial class MainWindow
         if (useConflicts && CurrentFilter != Filter.All && CurrentFilter != Filter.Conflicts)
             RowFilter.SelectedIndex = (int)Filter.All;
         selectedTarget = target;
-        selectedRow = target.Row == 0 && target.Column > 0 ? item.Alignment!.Rows.FirstOrDefault()?.Id ?? 0 : target.Row;
+        selectedRow = target.Row;
         selectedColumn = target.Column;
         RefreshSheetList(item, selectTarget: true);
         if (selectedRow == 0)

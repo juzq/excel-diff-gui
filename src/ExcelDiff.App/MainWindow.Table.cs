@@ -29,7 +29,7 @@ public partial class MainWindow
 
     private enum Filter { All, Content, Order, Key, Conflicts }
     private Filter CurrentFilter => (Filter)Math.Max(0, RowFilter.SelectedIndex);
-    private DataGrid[] Grids => [MineGrid, TheirsGrid];
+    private ComparisonGrid[] Grids => [MineGrid, TheirsGrid];
 
     private void ResetSelection()
     {
@@ -53,7 +53,10 @@ public partial class MainWindow
         syncingScroll = true;
         try
         {
+            var horizontal = grids.Mine.Viewer?.HorizontalOffset ?? 0;
+            var vertical = grids.Mine.Viewer?.VerticalOffset ?? 0;
             var replacedRows = false;
+            var replacedColumns = false;
             if (switchGrids || rebuildRows)
             {
                 var alignment = comparison?.Alignment;
@@ -70,38 +73,52 @@ public partial class MainWindow
                 if (anchor is { Unique: false })
                     MatchSummary.Text += $"  ·  {comparison!.KeyIssueCount} 行待核对";
                 CompareBar.IsEnabled = work is null && alignment is not null;
-
-                if (rebuildRows && comparison is not null)
-                {
-                    var rows = VisibleRows(comparison, result, filter);
-                    replacedRows = !RefreshRowsInPlace(grids, comparison.Alignment, rows, result);
-                    if (replacedRows)
-                    {
-                        grids.Mine.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Mine, result)).ToArray();
-                        grids.Theirs.ItemsSource = rows.Select(row => new GridRow(comparison.Alignment, row, Side.Theirs, result)).ToArray();
-                    }
-                    if (selectedRow != 0 && rows.All(row => row.Id != selectedRow))
-                    {
-                        selectedRow = 0;
-                        selectedColumn = 0;
-                    }
-                }
-
-                grids.Filter = filter;
-                grids.Result = result;
-                ShowSheetGrids(grids);
             }
 
-            if (selectedRow == 0 && (selectTarget || switchGrids))
+            if (comparison is not null && rebuildRows)
+            {
+                var alignment = comparison.Alignment;
+                var rows = VisibleRows(comparison, result, filter);
+                var slots = FoldRows(grids, rows, comparison, result, filter);
+                replacedRows = !RefreshRowsInPlace(grids, alignment, slots, result);
+                if (replacedRows)
+                {
+                    grids.Mine.ItemsSource = CreateItems(Side.Mine);
+                    grids.Theirs.ItemsSource = CreateItems(Side.Theirs);
+                }
+                replacedColumns = UpdateColumns(grids, comparison, result);
+
+                GridRows CreateItems(Side side) => new(slots.Select(slot => slot is RowMatch row
+                    ? new GridRow(alignment, row, side, result) : slot).ToList());
+            }
+
+            grids.Filter = filter;
+            grids.Result = result;
+            ShowSheetGrids(grids);
+
+            if (selectTarget && selectedTarget is { Row: 0, Column: > 0 })
+                selectedRow = MineGrid.Items.OfType<GridRow>().FirstOrDefault()?.Row.Id ?? 0;
+            if ((replacedRows || switchGrids) && selectedRow != 0 && FindGridRow(MineGrid, selectedRow) is null)
+            {
+                selectedRow = 0;
+                selectedColumn = 0;
+            }
+            if (selectedColumn != 0 && FindGridColumn(MineGrid, selectedColumn) is null) selectedColumn = 0;
+
+            if (selectedRow == 0 && (selectTarget || switchGrids || replacedRows || replacedColumns))
             {
                 foreach (var grid in Grids)
                 {
                     grid.CurrentCell = default;
                     grid.SelectedCells.Clear();
+                    if (selectTarget && selectedColumn != 0) grid.ScrollIntoView(null, FindGridColumn(grid, selectedColumn));
                 }
             }
-            else if (replacedRows || selectTarget || switchGrids)
-                SelectGridCells(scroll: selectedRow > 0, focus: null);
+            else if (replacedRows || replacedColumns || selectTarget || switchGrids)
+                SelectGridCells(scroll: true, focus: null);
+
+            if (replacedColumns && !switchGrids && !selectTarget)
+                RestoreScrollPosition(horizontal, vertical);
         }
         finally
         {
@@ -122,25 +139,31 @@ public partial class MainWindow
         {
             grids.Alignment = alignment;
             grids.Filter = null;
+            grids.ExpandedRows.Clear();
+            grids.ExpandedColumns.Clear();
         }
         sheetGrids.Add(grids);
         return grids;
     }
 
     private static bool RefreshRowsInPlace(SheetGrids grids, SheetAlignment alignment,
-        IReadOnlyList<RowMatch> rows, ResultSheet? result)
+        IReadOnlyList<object> rows, ResultSheet? result)
     {
-        if (grids.Mine.ItemsSource is not GridRow[] mine || grids.Theirs.ItemsSource is not GridRow[] theirs ||
-            mine.Length != rows.Count) return false;
+        if (grids.Mine.ItemsSource is not GridRows mine || grids.Theirs.ItemsSource is not GridRows theirs ||
+            mine.Count != rows.Count) return false;
         for (var index = 0; index < rows.Count; index++)
         {
-            var previous = mine[index].Row;
-            if (previous.Id != rows[index].Id || previous.Positions != rows[index].Positions) return false;
+            if (mine[index] is GridRow { Row: var previous } && rows[index] is RowMatch next)
+            {
+                if (previous.Id != next.Id || previous.Positions != next.Positions) return false;
+            }
+            else if (!Equals(mine[index], rows[index])) return false;
         }
         for (var index = 0; index < rows.Count; index++)
         {
-            mine[index].Update(alignment, rows[index], result);
-            theirs[index].Update(alignment, rows[index], result);
+            if (rows[index] is not RowMatch row) continue;
+            ((GridRow)mine[index]).Update(alignment, row, result);
+            ((GridRow)theirs[index]).Update(alignment, row, result);
         }
         RefreshVisibleCells(grids.Mine);
         RefreshVisibleCells(grids.Theirs);
@@ -161,12 +184,11 @@ public partial class MainWindow
     private SheetGrids CreateSheetGrids(SheetAlignment? alignment, SheetItem? item = null)
     {
         var style = (Style)FindResource(typeof(DataGrid));
-        return new(item, alignment, CreateGrid(Side.Mine), CreateGrid(Side.Theirs));
+        return new(item, alignment, CreateGrid(), CreateGrid());
 
-        ComparisonGrid CreateGrid(Side side)
+        ComparisonGrid CreateGrid()
         {
             var grid = new ComparisonGrid { Style = style, IsReadOnly = true };
-            if (alignment is not null) SetColumns(grid, alignment.Columns, side);
             grid.Loaded += OnGridLoaded;
             grid.CurrentCellChanged += OnCurrentCell;
             grid.PreviewMouseLeftButtonDown += OnEditCell;
@@ -228,35 +250,70 @@ public partial class MainWindow
         }).ToArray();
     }
 
-    private static void SetColumns(DataGrid grid, IReadOnlyList<ColumnMatch> columns, Side side)
+    private void SetColumns(DataGrid grid, IReadOnlyList<ColumnMatch> columns, Side side, FoldSlot[] folds, bool keepHiddenColumns)
     {
-        grid.EnableColumnVirtualization = columns.Count > NonVirtualizedDataColumnLimit;
-        grid.Columns.Add(new ComparisonColumn(-1)
+        var existing = grid.Columns.OfType<ComparisonColumn>().ToDictionary(column => column.ColumnId);
+        grid.Columns.Clear();
+        var gridColumnCount = columns.Count + folds.Length - (keepHiddenColumns ? 0 : folds.Sum(fold => fold.HiddenCount));
+        grid.EnableColumnVirtualization = gridColumnCount > NonVirtualizedDataColumnLimit;
+        grid.Columns.Add(existing.GetValueOrDefault(0) ?? new ComparisonColumn(-1, 0, range => ToggleFold(FoldAxis.Rows, range))
         {
             Header = new GridColumnHeader("行号", "右键合并整张工作表"),
             Width = new(58),
             IsReadOnly = true,
             ElementStyle = RowNumberStyle
         });
+        var foldIndex = 0;
+        var hiddenEnd = 0;
         for (var index = 0; index < columns.Count; index++)
         {
-            var column = columns[index];
-            var matchedLabel = column.Label;
-            var position = column.Positions[side];
-            var address = position == 0 ? "—" : Address.Letters(position);
-            var label = column.Labels[side];
-            var title = label.Length == 0 ? matchedLabel : label;
-            grid.Columns.Add(new ComparisonColumn(index)
+            if (foldIndex < folds.Length && folds[foldIndex].Range.Start == index)
             {
-                Header = new GridColumnHeader(title.Length == 0 ? address : address + "  " + title,
-                    $"{address}  {title}".TrimEnd() + " · 右键合并该列"),
-                MinWidth = 64,
-                Width = new(Math.Clamp(matchedLabel.Length * 7 + 24, 118, 245)),
-                ElementStyle = CellTextStyle,
-                CellStyle = SelectedCellStyle
-            });
+                var fold = folds[foldIndex++];
+                grid.Columns.Add(new DataGridTextColumn
+                {
+                    Header = CreateFoldButton(FoldAxis.Columns, fold, range => ToggleFold(FoldAxis.Columns, range)),
+                    HeaderStyle = (Style)FindResource("FoldColumnHeader"),
+                    CellStyle = FoldColumnCellStyle,
+                    Width = new(38),
+                    MinWidth = 38,
+                    CanUserResize = false,
+                    IsReadOnly = true
+                });
+                if (!fold.Expanded)
+                {
+                    if (!keepHiddenColumns)
+                    {
+                        index = fold.Range.End - 1;
+                        continue;
+                    }
+                    hiddenEnd = fold.Range.End;
+                }
+            }
+            var column = columns[index];
+            var dataColumn = existing.GetValueOrDefault(column.Id) ?? CreateDataColumn(column, index, side);
+            dataColumn.Visibility = index < hiddenEnd ? Visibility.Collapsed : Visibility.Visible;
+            grid.Columns.Add(dataColumn);
         }
         grid.FrozenColumnCount = 1;
+    }
+
+    private static ComparisonColumn CreateDataColumn(ColumnMatch column, int index, Side side)
+    {
+        var matchedLabel = column.Label;
+        var position = column.Positions[side];
+        var address = position == 0 ? "—" : Address.Letters(position);
+        var label = column.Labels[side];
+        var title = label.Length == 0 ? matchedLabel : label;
+        return new ComparisonColumn(index, column.Id)
+        {
+            Header = new GridColumnHeader(title.Length == 0 ? address : address + "  " + title,
+                $"{address}  {title}".TrimEnd() + " · 右键合并该列"),
+            MinWidth = 64,
+            Width = new(Math.Clamp(matchedLabel.Length * 7 + 24, 118, 245)),
+            ElementStyle = CellTextStyle,
+            CellStyle = SelectedCellStyle
+        };
     }
 
     private static readonly Style RowNumberStyle = new(typeof(TextBlock))
@@ -300,16 +357,20 @@ public partial class MainWindow
 
     private sealed record GridColumnHeader(string Text, string Tip);
 
-    private sealed class ComparisonColumn(int columnIndex) : DataGridTextColumn
+    private sealed class ComparisonColumn(int columnIndex, int columnId, Action<FoldRange>? toggleRows = null) : DataGridTextColumn
     {
+        public int ColumnId => columnId;
+
         protected override FrameworkElement GenerateElement(DataGridCell cell, object dataItem) =>
-            new ComparisonCellText(cell, columnIndex, dataItem) { Style = ElementStyle };
+            toggleRows is null ? new ComparisonCellText(cell, columnIndex, dataItem) { Style = ElementStyle }
+                : new RowNumberCell(cell, dataItem, ElementStyle, toggleRows);
     }
 
     private sealed class ComparisonCellText : TextBlock
     {
         private readonly DataGridCell cell;
         private readonly int columnIndex;
+        private object? displayedItem;
 
         public ComparisonCellText(DataGridCell cell, int columnIndex, object dataItem)
         {
@@ -322,19 +383,23 @@ public partial class MainWindow
         private void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
         {
             // A recycled cell can disconnect its old text element after preparing new content.
-            if (ReferenceEquals(cell.Content, this)) UpdateContent(e.NewValue);
+            if (ReferenceEquals(cell.Content, this) || cell.Content is RowNumberCell number && ReferenceEquals(number.Content, this))
+                UpdateContent(e.NewValue);
         }
 
-        public void Refresh() => UpdateContent(cell.DataContext);
+        public void Refresh() => UpdateContent(cell.DataContext, force: true);
 
-        private void UpdateContent(object? item)
+        public void UpdateContent(object? item, bool force = false)
         {
+            if (!force && ReferenceEquals(displayedItem, item)) return;
+            displayedItem = item;
             var row = item as GridRow;
             if (columnIndex < 0)
             {
                 Text = row?.Number ?? "";
                 ToolTip = row?.RowTip;
-                cell.ClearValue(DataGridCell.BackgroundProperty);
+                if (item is FoldSlot) cell.Background = FoldBackground;
+                else cell.ClearValue(DataGridCell.BackgroundProperty);
             }
             else if (row is not null && columnIndex < row.Alignment.Columns.Count)
             {
@@ -347,7 +412,8 @@ public partial class MainWindow
             {
                 Text = "";
                 ToolTip = null;
-                cell.ClearValue(DataGridCell.BackgroundProperty);
+                if (item is FoldSlot) cell.Background = FoldBackground;
+                else cell.ClearValue(DataGridCell.BackgroundProperty);
             }
         }
     }
@@ -360,9 +426,10 @@ public partial class MainWindow
     private void OnCurrentCell(object? sender, EventArgs e)
     {
         if (syncingCells || work is not null || sender is not DataGrid grid ||
-            (grid != MineGrid && grid != TheirsGrid) || grid.CurrentCell.Item is not GridRow row || grid.CurrentCell.Column is not { } column) return;
+            (grid != MineGrid && grid != TheirsGrid) || grid.CurrentCell.Item is not GridRow row ||
+            grid.CurrentCell.Column is not ComparisonColumn column) return;
         selectedRow = row.Row.Id;
-        selectedColumn = column.DisplayIndex == 0 ? 0 : row.Alignment.Columns[column.DisplayIndex - 1].Id;
+        selectedColumn = column.ColumnId;
         selectedTarget = null;
         syncingCells = true;
         try { SelectGridCells(scroll: true, focus: grid); }
@@ -375,14 +442,8 @@ public partial class MainWindow
         if (selectedRow == 0) return;
         foreach (var grid in Grids)
         {
-            if (grid == focus || grid.Visibility != Visibility.Visible || grid.Columns.Count == 0 ||
-                grid.ItemsSource is not GridRow[] items) continue;
-            var row = Array.Find(items, item => item.Row.Id == selectedRow);
-            if (row is null) continue;
-            var alignment = displayedGrids!.Alignment;
-            var match = alignment?.ColumnsById.GetValueOrDefault(selectedColumn);
-            var index = match is null ? 0 : alignment!.Columns.ToList().IndexOf(match) + 1;
-            var column = grid.Columns[index];
+            if (grid == focus || grid.Visibility != Visibility.Visible || FindGridRow(grid, selectedRow) is not { } row ||
+                FindGridColumn(grid, selectedColumn) is not { } column) continue;
             if (scroll) grid.ScrollIntoView(row, column);
             var cell = new DataGridCellInfo(row, column);
             grid.CurrentCell = cell;
@@ -390,6 +451,12 @@ public partial class MainWindow
             grid.SelectedCells.Add(cell);
         }
     }
+
+    private static GridRow? FindGridRow(DataGrid grid, int id) =>
+        (grid.ItemsSource as GridRows)?.OfType<GridRow>().FirstOrDefault(row => row.Row.Id == id);
+
+    private static ComparisonColumn? FindGridColumn(DataGrid grid, int id) =>
+        grid.Columns.OfType<ComparisonColumn>().FirstOrDefault(column => column.ColumnId == id && column.Visibility == Visibility.Visible);
 
     private void UpdateSelection()
     {
@@ -457,7 +524,7 @@ public partial class MainWindow
             StatusText.Text = sheets.Count == 0 ? "就绪" : "没有符合筛选条件的工作表";
             return;
         }
-        var count = MineGrid.Items.Count;
+        var count = MineGrid.Items.Count - (displayedGrids?.RowFoldCount ?? 0);
         var result = threeWayReview?.Get(current.Match);
         StatusText.Text = $"{current.Label}  ·  显示 {count} 行  ·  内容变化 {comparison.ChangedDataRowCount}  ·  顺序变化 {comparison.Alignment.Moved.Count}" +
             (result is null ? "" : $"  ·  当前表待解决 {result.Conflicts.Count}");
@@ -506,6 +573,11 @@ public partial class MainWindow
         public ComparisonGrid Theirs { get; } = theirs;
         public Filter? Filter { get; set; }
         public ResultSheet? Result { get; set; }
+        public HashSet<FoldRange> ExpandedRows { get; } = [];
+        public HashSet<FoldRange> ExpandedColumns { get; } = [];
+        public int RowFoldCount { get; set; }
+        public FoldSlot[]? ColumnFolds { get; set; }
+        public bool KeepHiddenColumns { get; set; }
     }
 
     private static ScrollViewer? FindViewer(DependencyObject root)
@@ -563,5 +635,5 @@ public partial class MainWindow
         }
     }
 
-    private sealed record GridCell(string Text, string Tip, Brush? Background);
+    private readonly record struct GridCell(string Text, string Tip, Brush? Background);
 }
