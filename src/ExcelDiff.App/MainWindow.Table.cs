@@ -60,8 +60,13 @@ public partial class MainWindow
                 MineLabel.Text = alignment?.Data.Mine?.Name ?? (files.Mine is null ? "" : "缺少此工作表");
                 TheirsLabel.Text = alignment?.Data.Theirs?.Name ?? (files.Theirs is null ? "" : "缺少此工作表");
                 var anchor = alignment?.Key;
-                MatchSummary.Text = alignment is null ? "" : anchor is null ? "按 Excel 行号" :
-                    "主键  " + string.Join(" + ", anchor.Columns.Select(id => alignment.ColumnsById[id].Label));
+                MatchSummary.Text = alignment switch
+                {
+                    null => "",
+                    { Key: { } key } => "主键  " + string.Join(" + ", key.Columns.Select(id => alignment.ColumnsById[id].Label)),
+                    { UsesContentAlignment: true } => "按行内容对齐",
+                    _ => "按 Excel 行号"
+                };
                 if (anchor is { Unique: false })
                     MatchSummary.Text += $"  ·  {comparison!.KeyIssueCount} 行待核对";
                 CompareBar.IsEnabled = work is null && alignment is not null;

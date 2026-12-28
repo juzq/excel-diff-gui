@@ -27,6 +27,47 @@ public sealed class MatchingTests
     }
 
     [Fact]
+    public void AlignsAnEnumInsertionAndBlankSeparatorWithoutChangingFollowingRows()
+    {
+        var mine = Grid("枚举", [T("幸存者状态")], [T("SurvivorStateEnum"), T("空闲"), T("SS_IDLE"), N(0)],
+            [T("幸存者性别")], [T("SurvivorGenderEnum"), T("未定义"), T("SG_NONE"), N(0)],
+            [CellValue.Blank, T("男"), T("SG_MALE"), N(1)]);
+        var theirs = Grid("枚举", [T("幸存者状态")], [T("SurvivorStateEnum"), T("空闲"), T("SS_IDLE"), N(0)],
+            [CellValue.Blank, T("冒险中"), T("SS_ADVENTURING"), N(9)], [],
+            [T("幸存者性别")], [T("SurvivorGenderEnum"), T("未定义"), T("SG_NONE"), N(0)],
+            [CellValue.Blank, T("男"), T("SG_MALE"), N(1)]);
+
+        var alignment = Compare(mine, theirs);
+        Assert.Null(alignment.Key);
+        var change = Assert.Single(alignment.Rows.Where(row => alignment.RowChanged(row, Side.Mine, Side.Theirs)));
+        Assert.Equal(new BySide<int>(0, 0, 3), change.Positions);
+        Assert.Equal(new[] { (1, 1), (2, 2), (0, 3), (3, 5), (4, 6), (5, 7) },
+            alignment.Rows.Select(row => (row.Positions.Mine, row.Positions.Theirs)));
+        Assert.Empty(alignment.Moved);
+
+        var reversed = Compare(theirs, mine);
+        var removed = Assert.Single(reversed.Rows.Where(row => reversed.RowChanged(row, Side.Mine, Side.Theirs)));
+        Assert.Equal(new BySide<int>(0, 3, 0), removed.Positions);
+
+        var positional = Compare(mine, theirs, rules: new(1, 2, []));
+        Assert.Equal(3, positional.Rows.Single(row => row.Positions.Mine == 3).Positions.Theirs);
+    }
+
+    [Fact]
+    public void KeepsRepeatedRowsAndAnEditedRowAlignedAfterAnInsertion()
+    {
+        var mine = Grid("枚举", [T("项目")], [T("前一组"), N(0)], [T("重复项"), N(1)], [T("重复项"), N(1)],
+            [T("下一组"), N(0)], [T("可修改项"), N(2)], [T("末行"), N(3)]);
+        var theirs = Grid("枚举", [T("项目")], [T("前一组"), N(0)], [T("新增项"), N(9)],
+            [T("重复项"), N(1)], [T("重复项"), N(1)], [T("下一组"), N(0)], [T("可修改项"), N(4)], [T("末行"), N(3)]);
+
+        var alignment = Compare(mine, theirs);
+        Assert.Equal(new[] { (0, 3), (6, 7) }, alignment.Rows.Where(row => alignment.RowChanged(row, Side.Mine, Side.Theirs))
+            .Select(row => (row.Positions.Mine, row.Positions.Theirs)));
+        Assert.Empty(alignment.Moved);
+    }
+
+    [Fact]
     public void CompositeKeysRemainTypedAndAmbiguousRowsDoNotAutoMerge()
     {
         var baseSheet = Grid("Tasks", [T("id"), T("level"), T("award")], [N(1), N(1), N(25)], [N(1), N(2), N(26)],

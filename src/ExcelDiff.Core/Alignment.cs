@@ -27,6 +27,8 @@ public sealed class SheetAlignment
     public IReadOnlyList<RowMatch> Rows { get; }
     public IReadOnlyList<KeyCandidate> Candidates { get; }
     public KeyCandidate? Key { get; }
+    public bool UsesContentAlignment => Rules.KeyColumns is null && Key is null &&
+        Data.Base is null && Data.Mine is not null && Data.Theirs is not null;
     public IReadOnlySet<int> Moved { get; }
     public IReadOnlyDictionary<int, RowMatch> RowsById { get; }
     public IReadOnlyDictionary<int, ColumnMatch> ColumnsById { get; }
@@ -225,7 +227,7 @@ public sealed class SheetAlignment
         return results.ToArray();
     }
 
-    private RecordKey? RowKey(Side side, int row, int[] columns)
+    private RecordKey<CellValue>? RowKey(Side side, int row, int[] columns)
     {
         var values = columns.Select(id => Data[side]!.Get(row, ColumnsById[id].Positions[side])).ToArray();
         return values.Any(value => value.Kind == CellKind.Blank ||
@@ -239,7 +241,7 @@ public sealed class SheetAlignment
         foreach (var side in Sides)
         {
             var missing = new List<int>();
-            var keys = new Dictionary<RecordKey, List<int>>();
+            var keys = new Dictionary<RecordKey<CellValue>, List<int>>();
             foreach (var row in rows[side])
             {
                 token.ThrowIfCancellationRequested();
@@ -265,9 +267,15 @@ public sealed class SheetAlignment
             matches.Add(new(matches.Count + 1, Data.Select(sheet => row <= sheet?.LastRow ? row : 0), true));
         }
 
-        var byKey = new Dictionary<RecordKey, int>();
+        if (UsesContentAlignment)
+        {
+            MatchRowsByContent(rows.Mine, rows.Theirs, matches, token);
+            return matches;
+        }
+
+        var byKey = new Dictionary<RecordKey<CellValue>, int>();
         var byPosition = new Dictionary<int, int>();
-        var unsafeKeys = new HashSet<RecordKey>();
+        var unsafeKeys = new HashSet<RecordKey<CellValue>>();
         if (Key is { } selected)
             foreach (var side in Sides)
                 foreach (var row in selected.Duplicate[side])
@@ -318,11 +326,106 @@ public sealed class SheetAlignment
         }
     }
 
-    private sealed class RecordKey(CellValue[] values) : IEquatable<RecordKey>
+    private void MatchRowsByContent(int[] mine, int[] theirs, List<RowMatch> matches, CancellationToken token)
     {
-        private CellValue[] Values { get; } = values;
-        public bool Equals(RecordKey? other) => other is not null && Values.AsSpan().SequenceEqual(other.Values);
-        public override bool Equals(object? obj) => obj is RecordKey other && Equals(other);
+        var shared = Columns.Where(column => column.Positions.Mine > 0 && column.Positions.Theirs > 0).ToArray();
+        var mineKeys = RowContents(Side.Mine, mine, shared, token);
+        var theirKeys = RowContents(Side.Theirs, theirs, shared, token);
+        var uniqueMine = UniquePositions(mineKeys, token);
+        var uniqueTheirs = UniquePositions(theirKeys, token);
+        var candidates = new List<(int Mine, int Theirs)>();
+        for (var index = 0; index < mine.Length; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (mineKeys[index] is { } key && uniqueMine[key] == index &&
+                uniqueTheirs.TryGetValue(key, out var other) && other >= 0)
+                candidates.Add((index, other));
+        }
+        // Keep the longest set of unique matches that preserves the row order on both sides.
+        var outOfOrder = OrderChanges.Moved(candidates, pair => pair.Theirs).ToHashSet();
+        var anchors = candidates.Where(pair => !outOfOrder.Contains(pair)).Append((Mine: mine.Length, Theirs: theirs.Length));
+
+        var left = 0;
+        var right = 0;
+        var offset = 0;
+        foreach (var anchor in anchors)
+        {
+            // Equal rows next to an anchor can also be paired when their contents are repeated elsewhere.
+            while (left < anchor.Mine && right < anchor.Theirs && SameContent(left, right))
+                AddEqual();
+            var leftEnd = anchor.Mine;
+            var rightEnd = anchor.Theirs;
+            while (left < leftEnd && right < rightEnd && SameContent(leftEnd - 1, rightEnd - 1))
+            {
+                leftEnd--;
+                rightEnd--;
+            }
+
+            // Compare unmatched rows by their physical positions relative to the preceding equal row.
+            while (left < leftEnd || right < rightEnd)
+            {
+                var leftPosition = left < leftEnd ? mine[left] + offset : int.MaxValue;
+                var rightPosition = right < rightEnd ? theirs[right] : int.MaxValue;
+                Add(leftPosition <= rightPosition ? mine[left++] : 0,
+                    rightPosition <= leftPosition ? theirs[right++] : 0);
+            }
+            while (left < anchor.Mine) AddEqual();
+            if (left < mine.Length) AddEqual();
+        }
+
+        bool SameContent(int mineIndex, int theirIndex)
+        {
+            token.ThrowIfCancellationRequested();
+            return mineKeys[mineIndex] is { } key && key.Equals(theirKeys[theirIndex]);
+        }
+
+        void AddEqual()
+        {
+            offset = theirs[right] - mine[left];
+            Add(mine[left++], theirs[right++]);
+        }
+
+        void Add(int mineRow, int theirRow)
+        {
+            token.ThrowIfCancellationRequested();
+            matches.Add(new(matches.Count + 1, new(0, mineRow, theirRow), false));
+        }
+    }
+
+    private RecordKey<(int Column, CellValue Value)>?[] RowContents(Side side, int[] rows, ColumnMatch[] shared,
+        CancellationToken token)
+    {
+        var columns = shared.ToDictionary(column => column.Positions[side], column => column.Id);
+        var entries = new Dictionary<int, List<(int Column, CellValue Value)>>();
+        foreach (var (address, value) in Data[side]!.Cells)
+        {
+            token.ThrowIfCancellationRequested();
+            if (address.Row < Rules.DataStart || value.Kind == CellKind.Blank ||
+                !columns.TryGetValue(address.Column, out var column)) continue;
+            if (!entries.TryGetValue(address.Row, out var cells)) entries[address.Row] = cells = [];
+            cells.Add((column, value));
+        }
+        return rows.Select(row => entries.TryGetValue(row, out var cells)
+            ? new RecordKey<(int Column, CellValue Value)>(cells.OrderBy(cell => cell.Column).ToArray()) : null).ToArray();
+    }
+
+    private static Dictionary<RecordKey<T>, int> UniquePositions<T>(RecordKey<T>?[] keys, CancellationToken token)
+        where T : IEquatable<T>
+    {
+        var positions = new Dictionary<RecordKey<T>, int>();
+        for (var index = 0; index < keys.Length; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (keys[index] is { } key && !positions.TryAdd(key, index)) positions[key] = -1;
+        }
+        return positions;
+    }
+
+    private sealed class RecordKey<T>(T[] values) : IEquatable<RecordKey<T>> where T : IEquatable<T>
+    {
+        private T[] Values { get; } = values;
+        public bool Equals(RecordKey<T>? other) => other is not null && Values.AsSpan().SequenceEqual(other.Values);
+        public override bool Equals(object? obj) => obj is RecordKey<T> other && Equals(other);
         public override int GetHashCode()
         {
             var hash = new HashCode();
