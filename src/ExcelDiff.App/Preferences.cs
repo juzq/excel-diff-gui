@@ -13,6 +13,15 @@ internal sealed class Preferences
     private readonly string directory = Environment.GetEnvironmentVariable("EXCELDIFF_SETTINGS_DIR") ??
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ExcelDiff", "matching");
 
+    public AppearanceMode GetAppearance() => Read<string>(AppearancePath) switch
+    {
+        nameof(AppearanceMode.Light) => AppearanceMode.Light,
+        nameof(AppearanceMode.Dark) => AppearanceMode.Dark,
+        _ => AppearanceMode.System
+    };
+
+    public void SaveAppearance(AppearanceMode mode) => Write(AppearancePath, mode.ToString());
+
     public MatchRules? Get(BySide<WorkbookFile?> files, SheetMatch sheet, CancellationToken token)
     {
         var rule = Read<StoredRule>(RulePath(files, sheet));
@@ -87,6 +96,7 @@ internal sealed class Preferences
         }
     }
 
+    private string AppearancePath => Path.Combine(directory, "appearance.json");
     private string RulePath(BySide<WorkbookFile?> files, SheetMatch match) => Path.Combine(directory,
         "rule-" + Hash(new { Files = WorkbookKey(files), Sheets = match.Sources.Select(source => source?.Name.ToUpperInvariant()) }) + ".json");
     private string SheetPath(BySide<WorkbookFile?> files) => Path.Combine(directory, "sheets-" + Hash(WorkbookKey(files)) + ".json");

@@ -213,8 +213,9 @@ internal static class Dialogs
             MinWidth = 430;
             MinHeight = 200;
             WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            Background = MainWindow.Brush("#F4F8FA");
-            Foreground = MainWindow.Brush("#172B36");
+            Appearance.PrepareWindow(this);
+            SetResourceReference(BackgroundProperty, "WindowBackground");
+            SetResourceReference(ForegroundProperty, "Text");
             FontFamily = owner.FontFamily;
             FontSize = 13;
             ShowInTaskbar = false;
@@ -245,11 +246,12 @@ internal static class Dialogs
             return box;
         }
 
-        public void Hint(string text) => Fields.Children.Add(new TextBlock
+        public void Hint(string text)
         {
-            Text = text, TextWrapping = TextWrapping.Wrap, Foreground = MainWindow.Brush("#536977"),
-            Margin = new(0, 5, 0, 8)
-        });
+            var hint = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, Margin = new(0, 5, 0, 8) };
+            hint.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+            Fields.Children.Add(hint);
+        }
 
         public void Finish(string done, Action action, Button? secondary = null, bool defaultToCancel = false)
         {
@@ -262,9 +264,10 @@ internal static class Dialogs
             };
             var accept = new Button
             {
-                Content = done, IsDefault = !defaultToCancel, Padding = new(14, 5, 14, 5), Background = MainWindow.Brush("#00685E"),
-                Foreground = System.Windows.Media.Brushes.White
+                Content = done, IsDefault = !defaultToCancel, Padding = new(14, 5, 14, 5)
             };
+            accept.SetResourceReference(BackgroundProperty, "Accent");
+            accept.SetResourceReference(ForegroundProperty, "PrimaryText");
             accept.Click += (_, _) =>
             {
                 try { action(); DialogResult = true; }

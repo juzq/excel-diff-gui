@@ -3,37 +3,57 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Excel 对比与合并" Width="1420" Height="870" MinWidth="940" MinHeight="620"
         WindowStartupLocation="CenterScreen" WindowState="Maximized" AllowDrop="True" PreviewDragOver="OnDragOver" Drop="OnDrop"
-        Background="#F3F6F8" Foreground="#172B36" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13"
-        Loaded="OnLoaded" Closing="OnClosing" PreviewKeyDown="OnShortcut" UseLayoutRounding="True">
+        Background="{DynamicResource WindowBackground}" Foreground="{DynamicResource Text}" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="13"
+        Closing="OnClosing" PreviewKeyDown="OnShortcut" UseLayoutRounding="True">
   <Window.Resources>
-    <SolidColorBrush x:Key="Line" Color="#D9E2E8"/>
-    <SolidColorBrush x:Key="Muted" Color="#536977"/>
-    <SolidColorBrush x:Key="Accent" Color="#00685E"/>
-    <Style TargetType="Button">
+    <Geometry x:Key="SystemThemeIcon">M 2,3 H 22 V 16 H 2 Z M 12,16 V 21 M 7,21 H 17</Geometry>
+    <Geometry x:Key="LightThemeIcon">M 12,7 A 5,5 0 1 0 12,17 A 5,5 0 1 0 12,7 Z M 12,2 V 4 M 12,20 V 22 M 2,12 H 4 M 20,12 H 22 M 5,5 L 6.5,6.5 M 17.5,17.5 L 19,19 M 5,19 L 6.5,17.5 M 17.5,6.5 L 19,5</Geometry>
+    <Geometry x:Key="DarkThemeIcon">M 20.5,15 A 9,9 0 1 1 9,3 A 9,9 0 0 0 20.5,15 Z</Geometry>
+    <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
       <Setter Property="MinHeight" Value="29"/>
       <Setter Property="Padding" Value="10,4"/>
       <Setter Property="Margin" Value="0,0,6,0"/>
-      <Setter Property="Background" Value="#FFFFFF"/>
-      <Setter Property="BorderBrush" Value="#C7D6DF"/>
-      <Setter Property="Foreground" Value="#203A49"/>
+      <Setter Property="Background" Value="{DynamicResource ButtonBackground}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource ButtonBorder}"/>
+      <Setter Property="Foreground" Value="{DynamicResource ButtonText}"/>
     </Style>
     <Style TargetType="Button" x:Key="Primary" BasedOn="{StaticResource {x:Type Button}}">
-      <Setter Property="Background" Value="{StaticResource Accent}"/>
-      <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
-      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="Background" Value="{DynamicResource Accent}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource Accent}"/>
+      <Setter Property="Foreground" Value="{DynamicResource PrimaryText}"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
-    <Style TargetType="CheckBox">
+    <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
       <Setter Property="VerticalAlignment" Value="Center"/>
       <Setter Property="Margin" Value="0,0,10,0"/>
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+    </Style>
+    <Style x:Key="SheetStatus" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{DynamicResource ModifiedText}"/>
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding Status}" Value="新增">
+          <Setter Property="Foreground" Value="{DynamicResource Accent}"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Status}" Value="删除">
+          <Setter Property="Foreground" Value="{DynamicResource DeletedText}"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Status}" Value="相同">
+          <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding Status}" Value="待比较">
+          <Setter Property="Foreground" Value="{DynamicResource Muted}"/>
+        </DataTrigger>
+      </Style.Triggers>
     </Style>
     <Style TargetType="DataGrid">
-      <Setter Property="Background" Value="White"/>
+      <Setter Property="Background" Value="{DynamicResource Surface}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/>
       <Setter Property="BorderThickness" Value="0"/>
-      <Setter Property="AlternatingRowBackground" Value="#F8FAFB"/>
+      <Setter Property="RowBackground" Value="{DynamicResource Surface}"/>
+      <Setter Property="AlternatingRowBackground" Value="{DynamicResource AlternatingRow}"/>
       <Setter Property="GridLinesVisibility" Value="All"/>
-      <Setter Property="HorizontalGridLinesBrush" Value="#E7EDF0"/>
-      <Setter Property="VerticalGridLinesBrush" Value="#E7EDF0"/>
+      <Setter Property="HorizontalGridLinesBrush" Value="{DynamicResource GridLine}"/>
+      <Setter Property="VerticalGridLinesBrush" Value="{DynamicResource GridLine}"/>
       <Setter Property="AutoGenerateColumns" Value="False"/>
       <Setter Property="EnableRowVirtualization" Value="True"/>
       <Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/>
@@ -51,9 +71,9 @@
       <Setter Property="FontSize" Value="12"/>
     </Style>
     <Style TargetType="DataGridColumnHeader">
-      <Setter Property="Background" Value="#EAF0F4"/>
-      <Setter Property="Foreground" Value="#263F4C"/>
-      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="Background" Value="{DynamicResource GridHeader}"/>
+      <Setter Property="Foreground" Value="{DynamicResource GridHeaderText}"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
       <Setter Property="BorderThickness" Value="0,0,1,1"/>
       <Setter Property="Padding" Value="7,0"/>
       <Setter Property="HorizontalContentAlignment" Value="Left"/>
@@ -71,14 +91,14 @@
       <Setter Property="ContentTemplate" Value="{x:Null}"/>
     </Style>
   </Window.Resources>
-  <Grid>
+  <Grid Background="{DynamicResource WindowBackground}">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="*"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
-    <Border Background="#102C3B" Padding="18,12">
+    <Border Background="{DynamicResource TopBar}" Padding="18,12">
       <DockPanel LastChildFill="True">
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
           <TextBlock x:Name="UnsavedState" Visibility="Collapsed" Foreground="#FFD58A" FontWeight="SemiBold"
@@ -87,16 +107,21 @@
           <Button x:Name="RedoButton" Click="OnRedo" Content="恢复" IsEnabled="False" ToolTip="恢复上一次撤销（Ctrl+Y）"/>
           <Button x:Name="SaveButton" Click="OnSave" Content="保存" Style="{StaticResource Primary}" IsEnabled="False"
                   ToolTip="保存两侧工作簿的所有改动（Ctrl+S）"/>
+          <Button x:Name="AppearanceButton" Click="OnAppearanceClick" Width="34" Height="29" Padding="0" Margin="6,0,0,0">
+            <Path x:Name="AppearanceIcon" Width="17" Height="17" Stretch="Uniform" StrokeThickness="1.5"
+                  Stroke="{Binding Foreground, ElementName=AppearanceButton}" StrokeStartLineCap="Round"
+                  StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+          </Button>
         </StackPanel>
         <TextBlock Text="Excel 对比与合并" FontSize="23" FontWeight="SemiBold" Foreground="#F7FCFF" VerticalAlignment="Center"/>
       </DockPanel>
     </Border>
-    <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1">
       <StackPanel x:Name="RolesPanel" Margin="18,7" VerticalAlignment="Center"/>
     </Border>
     <Grid x:Name="ComparisonContent" Grid.Row="2">
       <Grid.ColumnDefinitions><ColumnDefinition Width="236"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-      <Border Background="#F5F8FA" BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0">
+      <Border Background="{DynamicResource Sidebar}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,1,0">
         <DockPanel Margin="12,12,10,6">
           <StackPanel DockPanel.Dock="Top">
             <TextBlock Text="工作表" FontSize="15" FontWeight="SemiBold" Margin="2,0,0,8"/>
@@ -112,7 +137,7 @@
                 <Grid Margin="1,5">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" MaxWidth="146" HorizontalAlignment="Left" ToolTip="{Binding Label}"/>
-                  <TextBlock Grid.Column="1" Text="{Binding Status}" FontSize="11" Foreground="{Binding Accent}" Margin="7,1,0,0"/>
+                  <TextBlock Grid.Column="1" Text="{Binding Status}" FontSize="11" Style="{StaticResource SheetStatus}" Margin="7,1,0,0"/>
                 </Grid>
               </DataTemplate>
             </ListBox.ItemTemplate>
@@ -121,7 +146,7 @@
       </Border>
       <Grid Grid.Column="1">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <Border Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="10,6">
+        <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="0,0,0,1" Padding="10,6">
           <WrapPanel x:Name="CompareBar" IsEnabled="False">
             <Button Click="OnMatching" Content="表头、主键与列配对…"/>
             <ComboBox x:Name="RowFilter" MinWidth="98" Height="29" Margin="0,0,6,0" SelectedIndex="0" SelectionChanged="OnFilter">
@@ -132,58 +157,58 @@
             <Button Click="OnNext" Content="下一处" ToolTip="F7"/>
             <Button x:Name="ConflictPrevious" Click="OnConflictPrevious" Content="上个冲突" Visibility="Collapsed"/>
             <Button x:Name="ConflictNext" Click="OnConflictNext" Content="下个冲突" Visibility="Collapsed"/>
-            <TextBlock x:Name="MatchSummary" Foreground="{StaticResource Muted}" VerticalAlignment="Center" Margin="4,0" TextTrimming="CharacterEllipsis"/>
+            <TextBlock x:Name="MatchSummary" Foreground="{DynamicResource Muted}" VerticalAlignment="Center" Margin="4,0" TextTrimming="CharacterEllipsis"/>
           </WrapPanel>
         </Border>
-        <Border x:Name="ConflictBanner" Grid.Row="1" Background="#FFF2DB" BorderBrush="#F2D09B" BorderThickness="0,0,0,1"
+        <Border x:Name="ConflictBanner" Grid.Row="1" Background="{DynamicResource ConflictBanner}" BorderBrush="{DynamicResource ConflictBorder}" BorderThickness="0,0,0,1"
                 Padding="12,6" Visibility="Collapsed">
-          <TextBlock x:Name="ConflictText" Foreground="#6E420E" TextWrapping="Wrap"/>
+          <TextBlock x:Name="ConflictText" Foreground="{DynamicResource ConflictText}" TextWrapping="Wrap"/>
         </Border>
         <Grid Grid.Row="2">
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="5"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-          <Border Background="#E0EEEF" Padding="9,6">
+          <Border Background="{DynamicResource MineHeader}" Padding="9,6">
             <StackPanel>
               <TextBlock x:Name="MinePathLabel" FontWeight="SemiBold" TextWrapping="Wrap"/>
-              <TextBlock x:Name="MineLabel" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+              <TextBlock x:Name="MineLabel" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"/>
             </StackPanel>
           </Border>
-          <Border Grid.Column="2" Background="#DDEAF3" Padding="9,6">
+          <Border Grid.Column="2" Background="{DynamicResource TheirsHeader}" Padding="9,6">
             <StackPanel>
               <TextBlock x:Name="TheirsPathLabel" FontWeight="SemiBold" TextWrapping="Wrap"/>
-              <TextBlock x:Name="TheirsLabel" Foreground="{StaticResource Muted}" TextWrapping="Wrap"/>
+              <TextBlock x:Name="TheirsLabel" Foreground="{DynamicResource Muted}" TextWrapping="Wrap"/>
             </StackPanel>
           </Border>
-          <GridSplitter Grid.RowSpan="2" Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#C8D6DE"/>
+          <GridSplitter Grid.RowSpan="2" Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="{DynamicResource Splitter}"/>
           <Grid x:Name="MineGridHost" Grid.Row="1"/>
           <Grid x:Name="TheirsGridHost" Grid.Row="1" Grid.Column="2"/>
-          <Border x:Name="StartPanel" Grid.RowSpan="2" Grid.ColumnSpan="3" Background="#FFFFFF">
+          <Border x:Name="StartPanel" Grid.RowSpan="2" Grid.ColumnSpan="3" Background="{DynamicResource Surface}">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24">
               <TextBlock Text="选择要比较的工作簿" FontSize="25" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-              <TextBlock Text="也可以将两份 .xlsx 拖到此窗口。" Margin="0,8,0,16" Foreground="{StaticResource Muted}" HorizontalAlignment="Center"/>
+              <TextBlock Text="也可以将两份 .xlsx 拖到此窗口。" Margin="0,8,0,16" Foreground="{DynamicResource Muted}" HorizontalAlignment="Center"/>
               <Button Click="OnOpenTwo" Content="选择两份工作簿…" Style="{StaticResource Primary}" HorizontalAlignment="Center"/>
             </StackPanel>
           </Border>
         </Grid>
       </Grid>
     </Grid>
-    <Border Grid.Row="3" Background="#F5F8FA" BorderThickness="0,1,0,0" BorderBrush="{StaticResource Line}" Padding="13,6">
+    <Border Grid.Row="3" Background="{DynamicResource Sidebar}" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Line}" Padding="13,6">
       <DockPanel>
         <TextBlock x:Name="SelectionText" DockPanel.Dock="Right" FontFamily="Consolas, Microsoft YaHei UI" Margin="12,0,0,0" TextTrimming="CharacterEllipsis" MaxWidth="465"/>
-        <TextBlock x:Name="StatusText" Foreground="{StaticResource Muted}" Text="就绪" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="StatusText" Foreground="{DynamicResource Muted}" Text="就绪" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Border>
-    <Grid x:Name="LoadingOverlay" Grid.RowSpan="4" Panel.ZIndex="1" Background="#F3F6F8" Visibility="Collapsed">
+    <Grid x:Name="LoadingOverlay" Grid.RowSpan="4" Panel.ZIndex="1" Background="{DynamicResource WindowBackground}" Visibility="Collapsed">
       <Border HorizontalAlignment="Center" VerticalAlignment="Center" Width="240" Padding="24"
-              Background="#FFFFFF" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8">
+              Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="8">
         <StackPanel>
           <TextBlock Text="加载中" FontSize="20" FontWeight="SemiBold" HorizontalAlignment="Center"/>
           <ProgressBar x:Name="LoadingProgress" Height="6" Margin="0,16,0,0" Maximum="100"
-                       Foreground="{StaticResource Accent}" AutomationProperties.Name="工作簿比较进度">
+                       Foreground="{DynamicResource Accent}" AutomationProperties.Name="工作簿比较进度">
             <ProgressBar.Template>
               <ControlTemplate TargetType="{x:Type ProgressBar}">
                 <Grid ClipToBounds="True">
-                  <Border x:Name="PART_Track" Background="#DDE9E9" CornerRadius="3"/>
+                  <Border x:Name="PART_Track" Background="{DynamicResource ProgressTrack}" CornerRadius="3"/>
                   <Border x:Name="PART_Indicator" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}" CornerRadius="3"/>
                 </Grid>
               </ControlTemplate>

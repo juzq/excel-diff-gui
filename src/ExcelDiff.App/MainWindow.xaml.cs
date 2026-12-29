@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -15,6 +16,8 @@ public partial class MainWindow : Window
 {
     private readonly string[] arguments;
     private readonly Preferences preferences = new();
+    private readonly bool externalMerge;
+    private AppearanceMode appearanceMode;
     private BySide<WorkbookFile?> files;
     private List<SheetItem> sheets = [];
     private SheetItem? current;
@@ -23,7 +26,6 @@ public partial class MainWindow : Window
     private SaveTarget? svnTarget;
     private CancellationTokenSource? work;
     private bool selectingSheet;
-    private bool externalMerge;
     private bool savedMergeComplete;
     private bool closingAfterSave;
     private bool closed;
@@ -31,10 +33,64 @@ public partial class MainWindow : Window
     public MainWindow(string[] arguments)
     {
         this.arguments = arguments;
+        externalMerge = arguments.FirstOrDefault() == "merge";
+        ExitCode = externalMerge ? 1 : 0;
+        appearanceMode = preferences.GetAppearance();
+        Appearance.Apply(appearanceMode);
         InitializeComponent();
+        Appearance.PrepareWindow(this, waitForDarkFirstFrame: true);
+        ContentRendered += OnFirstContentRendered;
+        UpdateAppearanceButton();
+        SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
         emptyGrids = CreateSheetGrids(null);
         ShowSheetGrids(emptyGrids);
         RenderRoles();
+    }
+
+    private void OnAppearanceClick(object sender, RoutedEventArgs e)
+    {
+        var mode = Appearance.NextMode(appearanceMode);
+        try { preferences.SaveAppearance(mode); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Report(new IOException("无法保存主题设置。" + error.Message, error));
+            return;
+        }
+
+        appearanceMode = mode;
+        Appearance.Apply(mode);
+        UpdateAppearanceButton();
+    }
+
+    private void UpdateAppearanceButton()
+    {
+        var (icon, label) = DescribeAppearance(appearanceMode);
+        var (_, nextLabel) = DescribeAppearance(Appearance.NextMode(appearanceMode));
+        AppearanceIcon.Data = (Geometry)FindResource(icon);
+        AutomationProperties.SetName(AppearanceButton, $"主题：{label}");
+        AutomationProperties.SetHelpText(AppearanceButton, $"切换为{nextLabel}");
+        AppearanceButton.ToolTip = $"主题：{label}。点击切换为{nextLabel}";
+    }
+
+    private static (string Icon, string Label) DescribeAppearance(AppearanceMode mode) => mode switch
+    {
+        AppearanceMode.Light => ("LightThemeIcon", "明亮"),
+        AppearanceMode.Dark => ("DarkThemeIcon", "暗黑"),
+        _ => ("SystemThemeIcon", "跟随系统")
+    };
+
+    private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e) =>
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (closed) return;
+            if (appearanceMode == AppearanceMode.System) Appearance.Apply(appearanceMode);
+            UpdateAppearanceButton();
+        });
+
+    protected override void OnClosed(EventArgs e)
+    {
+        SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+        base.OnClosed(e);
     }
 
     public int ExitCode { get; private set; }
@@ -42,10 +98,9 @@ public partial class MainWindow : Window
     private string MineRole => ThreeWay ? "我的版本" : "左侧";
     private string TheirRole => ThreeWay ? "对方版本" : "右侧";
 
-    private async void OnLoaded(object sender, RoutedEventArgs e)
+    private async void OnFirstContentRendered(object? sender, EventArgs e)
     {
-        externalMerge = arguments.FirstOrDefault() == "merge";
-        if (externalMerge) ExitCode = 1;
+        ContentRendered -= OnFirstContentRendered;
         try
         {
             if (OpenRequest.Parse(arguments) is { } request) await OpenAsync(request);
@@ -329,7 +384,9 @@ public partial class MainWindow : Window
             ? Visibility.Visible : Visibility.Collapsed;
         if (files.Mine is null)
         {
-            RolesPanel.Children.Add(new TextBlock { Text = "打开 .xlsx 工作簿以查看工作表与单元格差异", Foreground = Brush("#536977") });
+            var hint = new TextBlock { Text = "打开 .xlsx 工作簿以查看工作表与单元格差异" };
+            hint.SetResourceReference(TextBlock.ForegroundProperty, "Muted");
+            RolesPanel.Children.Add(hint);
             return;
         }
         void Add(string role, string path)
@@ -424,13 +481,6 @@ public partial class MainWindow : Window
         }
     }
 
-    internal static SolidColorBrush Brush(string rgb)
-    {
-        var brush = (SolidColorBrush)new BrushConverter().ConvertFromString(rgb)!;
-        brush.Freeze();
-        return brush;
-    }
-
     private sealed class SheetComparison
     {
         public SheetAlignment Alignment { get; }
@@ -485,10 +535,6 @@ public partial class MainWindow : Window
 
     private sealed class SheetItem(SheetMatch match) : INotifyPropertyChanged
     {
-        private static readonly Brush Added = Brush("#00685E");
-        private static readonly Brush Deleted = Brush("#A43D39");
-        private static readonly Brush Modified = Brush("#70501A");
-        private static readonly Brush Neutral = Brush("#536977");
         public SheetMatch Match { get; private set; } = match;
         public BySide<string?> SourceNames => Match.Sources.Select(source => source?.Name);
         public string Label => Match.Label;
@@ -496,7 +542,6 @@ public partial class MainWindow : Window
         public SheetAlignment? Alignment => Comparison?.Alignment;
         public string Status { get; private set; } = match.Sources.Mine is null ? "新增" :
             match.Sources.Theirs is null ? "删除" : "待比较";
-        public Brush Accent => Status switch { "新增" => Added, "删除" => Deleted, "相同" or "待比较" => Neutral, _ => Modified };
         public event PropertyChangedEventHandler? PropertyChanged;
         public void SetComparison(SheetComparison comparison, ResultSheet? result)
         {
@@ -510,7 +555,6 @@ public partial class MainWindow : Window
             if (Status == status) return;
             Status = status;
             PropertyChanged?.Invoke(this, new(nameof(Status)));
-            PropertyChanged?.Invoke(this, new(nameof(Accent)));
         }
     }
 }

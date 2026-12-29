@@ -323,7 +323,7 @@ public partial class MainWindow
             new Setter(TextBlock.MarginProperty, new Thickness(6, 0, 4, 0)),
             new Setter(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center),
             new Setter(TextBlock.FontFamilyProperty, new FontFamily("Consolas, Microsoft YaHei UI")),
-            new Setter(TextBlock.ForegroundProperty, Brush("#536977"))
+            new Setter(TextBlock.ForegroundProperty, new DynamicResourceExtension("Muted"))
         }
     };
 
@@ -347,9 +347,9 @@ public partial class MainWindow
                 Value = true,
                 Setters =
                 {
-                    new Setter(BorderBrushProperty, Brush("#00685E")),
+                    new Setter(BorderBrushProperty, new DynamicResourceExtension("Accent")),
                     new Setter(BorderThicknessProperty, new Thickness(2)),
-                    new Setter(DataGridCell.ForegroundProperty, Brush("#173A3A"))
+                    new Setter(DataGridCell.ForegroundProperty, new DynamicResourceExtension("SelectedCellText"))
                 }
             }
         }
@@ -398,7 +398,7 @@ public partial class MainWindow
             {
                 Text = row?.Number ?? "";
                 ToolTip = row?.RowTip;
-                if (item is FoldSlot) cell.Background = FoldBackground;
+                if (item is FoldSlot) cell.SetResourceReference(DataGridCell.BackgroundProperty, "FoldBackground");
                 else cell.ClearValue(DataGridCell.BackgroundProperty);
             }
             else if (row is not null && columnIndex < row.Alignment.Columns.Count)
@@ -406,13 +406,14 @@ public partial class MainWindow
                 var display = row.GetCell(columnIndex);
                 Text = display.Text;
                 ToolTip = display.Tip;
-                cell.Background = display.Background;
+                if (display.BackgroundKey is { } key) cell.SetResourceReference(DataGridCell.BackgroundProperty, key);
+                else cell.Background = null;
             }
             else
             {
                 Text = "";
                 ToolTip = null;
-                if (item is FoldSlot) cell.Background = FoldBackground;
+                if (item is FoldSlot) cell.SetResourceReference(DataGridCell.BackgroundProperty, "FoldBackground");
                 else cell.ClearValue(DataGridCell.BackgroundProperty);
             }
         }
@@ -593,13 +594,6 @@ public partial class MainWindow
 
     private sealed class GridRow(SheetAlignment alignment, RowMatch row, Side side, ResultSheet? result)
     {
-        private static readonly Brush Insert = Brush("#DCEFE5");
-        private static readonly Brush Delete = Brush("#F8E2DE");
-        private static readonly Brush Change = Brush("#FFF0CB");
-        private static readonly Brush Conflict = Brush("#FDD8C1");
-        private static readonly Brush Invalid = Brush("#EEE5F8");
-        private static readonly Brush Missing = Brush("#EDF2F4");
-        private static readonly Brush HeaderColor = Brush("#EAF0F4");
         public SheetAlignment Alignment => alignment;
         public RowMatch Row => row;
         public string Number => Position(row.Positions[side]);
@@ -622,18 +616,18 @@ public partial class MainWindow
             var rowIndex = row.Positions[side];
             var colIndex = column.Positions[side];
             if (rowIndex == 0 || colIndex == 0)
-                return new("", "此版本缺少对应的行或列", conflict ? Conflict : row.Issue is null ? Missing : Invalid);
+                return new("", "此版本缺少对应的行或列", conflict ? "ConflictCell" : row.Issue is null ? "MissingCell" : "InvalidCell");
 
             var mine = alignment.Value(Side.Mine, row, column);
             var theirs = alignment.Value(Side.Theirs, row, column);
             var value = side == Side.Mine ? mine : theirs;
             var other = side == Side.Mine ? Side.Theirs : Side.Mine;
-            var background = conflict ? Conflict : row.Issue is not null ? Invalid :
-                row.Positions[other] == 0 || column.Positions[other] == 0 ? side == Side.Mine ? Delete : Insert :
-                mine != theirs ? Change : row.IsHeader ? HeaderColor : null;
-            return new(value.Display, $"{new Address(rowIndex, colIndex)}  ·  {DescribeValue(value)}", background);
+            var backgroundKey = conflict ? "ConflictCell" : row.Issue is not null ? "InvalidCell" :
+                row.Positions[other] == 0 || column.Positions[other] == 0 ? side == Side.Mine ? "DeletedCell" : "AddedCell" :
+                mine != theirs ? "ChangedCell" : row.IsHeader ? "GridHeader" : null;
+            return new(value.Display, $"{new Address(rowIndex, colIndex)}  ·  {DescribeValue(value)}", backgroundKey);
         }
     }
 
-    private readonly record struct GridCell(string Text, string Tip, Brush? Background);
+    private readonly record struct GridCell(string Text, string Tip, string? BackgroundKey);
 }

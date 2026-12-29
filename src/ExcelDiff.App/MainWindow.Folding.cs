@@ -82,12 +82,11 @@ public partial class MainWindow
         }
     }
 
-    private static readonly System.Windows.Media.Brush FoldBackground = Brush("#EDF5F6");
     private static readonly Style FoldColumnCellStyle = new(typeof(DataGridCell))
     {
         Setters =
         {
-            new Setter(BackgroundProperty, FoldBackground),
+            new Setter(BackgroundProperty, new DynamicResourceExtension("FoldBackground")),
             new Setter(FocusableProperty, false)
         }
     };
@@ -294,7 +293,7 @@ public partial class MainWindow
             if (item is FoldSlot fold)
             {
                 Content = CreateFoldButton(FoldAxis.Rows, fold, toggle);
-                cell.Background = FoldBackground;
+                cell.SetResourceReference(DataGridCell.BackgroundProperty, "FoldBackground");
             }
             else
             {
