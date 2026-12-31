@@ -155,6 +155,7 @@ public partial class MainWindow
     private void ToggleFold(FoldAxis axis, FoldRange range)
     {
         if (work is not null || syncingCells || displayedGrids is not { Alignment: not null } grids) return;
+        ClearHeaderSelection();
         var vertical = grids.Mine.Viewer?.VerticalOffset ?? 0;
         syncingCells = true;
         syncingScroll = true;

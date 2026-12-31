@@ -103,7 +103,7 @@
         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
           <TextBlock x:Name="UnsavedState" Visibility="Collapsed" Foreground="#FFD58A" FontWeight="SemiBold"
                      VerticalAlignment="Center" Margin="0,0,12,0" AutomationProperties.LiveSetting="Polite"/>
-          <Button x:Name="UndoButton" Click="OnUndo" Content="撤销" IsEnabled="False" ToolTip="撤销上一次修改或合并（Ctrl+Z）"/>
+          <Button x:Name="UndoButton" Click="OnUndo" Content="撤销" IsEnabled="False" ToolTip="撤销上一次修改或复制（Ctrl+Z）"/>
           <Button x:Name="RedoButton" Click="OnRedo" Content="恢复" IsEnabled="False" ToolTip="恢复上一次撤销（Ctrl+Y）"/>
           <Button x:Name="SaveButton" Click="OnSave" Content="保存" Style="{StaticResource Primary}" IsEnabled="False"
                   ToolTip="保存两侧工作簿的所有改动（Ctrl+S）"/>

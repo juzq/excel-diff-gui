@@ -61,13 +61,24 @@ public partial class MainWindow
         });
     }
 
-    private void OnMergeMenu(object sender, MouseButtonEventArgs e)
+    private void OnCopyMenu(object sender, MouseButtonEventArgs e)
     {
         if (work is not null || sender is not DataGrid grid || current is not { Alignment: not null } item ||
-            e.OriginalSource is not DependencyObject clicked || MergeTarget(clicked) is not { } target) return;
+            e.OriginalSource is not DependencyObject clicked || GetChangeTarget(clicked) is not { } target) return;
+        ChangeTarget[] targets = [target];
+        if (target.Scope is ChangeScope.Row or ChangeScope.Column)
+        {
+            if (SelectedHeaders?.Contains(target) != true) SelectHeader(grid, target, ModifierKeys.None);
+            targets = SelectedHeaders!.ToArray();
+        }
+        else if (SelectedHeaders is not null)
+        {
+            ResetSelection();
+            UpdateSelection();
+        }
         var source = grid == MineGrid ? Side.Mine : Side.Theirs;
         var menu = new ContextMenu { PlacementTarget = grid, Placement = PlacementMode.MousePoint };
-        menu.Items.Add(CreateMergeItem(item, target, source));
+        menu.Items.Add(CreateCopyItem(item, target, targets, source));
         e.Handled = true;
         menu.IsOpen = true;
     }
@@ -76,7 +87,7 @@ public partial class MainWindow
     {
         if (e.ClickCount != 2 || work is not null || history is null || sender is not DataGrid grid ||
             current is not { Alignment: { } alignment } item || e.OriginalSource is not DependencyObject clicked ||
-            MergeTarget(clicked) is not { Scope: ChangeScope.Cell } target) return;
+            GetChangeTarget(clicked) is not { Scope: ChangeScope.Cell } target) return;
 
         var side = grid == MineGrid ? Side.Mine : Side.Theirs;
         var row = alignment.RowsById[target.Row];
@@ -96,7 +107,7 @@ public partial class MainWindow
         await StageChange(item, side, operation => operation.Edit(item.Match, target.Row, target.Column, value));
     }
 
-    private static ChangeTarget? MergeTarget(DependencyObject clicked)
+    private static ChangeTarget? GetChangeTarget(DependencyObject clicked)
     {
         for (DependencyObject? element = clicked; element is not null; element = element switch
         {
@@ -106,6 +117,7 @@ public partial class MainWindow
             _ => null
         })
         {
+            if (element is Thumb) break;
             if (element is DataGridColumnHeader { Column: ComparisonColumn header })
                 return header.ColumnId == 0 ? new(ChangeScope.Sheet) : new(ChangeScope.Column, Column: header.ColumnId);
             if (element is DataGridCell { DataContext: GridRow row, Column: ComparisonColumn cell })
@@ -116,63 +128,62 @@ public partial class MainWindow
         return null;
     }
 
-    private MenuItem CreateMergeItem(SheetItem item, ChangeTarget target, Side source)
+    private MenuItem CreateCopyItem(SheetItem item, ChangeTarget target, ChangeTarget[] selection, Side source)
     {
         var sheet = item.Alignment!;
         var destination = source == Side.Mine ? Side.Theirs : Side.Mine;
         var targetName = destination == Side.Mine ? "左侧" : "右侧";
-        var sourceSheet = sheet.Data[source];
-        var targetSheet = sheet.Data[destination];
-        var row = sheet.RowsById.GetValueOrDefault(target.Row);
-        var column = sheet.ColumnsById.GetValueOrDefault(target.Column);
-        var action = target.Scope switch
+        int PositionOf(ChangeTarget selected, Side side) => selected.Scope switch
         {
-            ChangeScope.Row => "合并该行",
-            ChangeScope.Column => "合并该列",
-            ChangeScope.Sheet => "合并整张工作表",
-            _ => "合并单元格"
+            ChangeScope.Row => sheet.RowsById[selected.Row].Positions[side],
+            ChangeScope.Column => sheet.ColumnsById[selected.Column].Positions[side],
+            ChangeScope.Sheet => sheet.Data[side] is null ? 0 : 1,
+            _ => 1
         };
-        bool Exists(Side side) => target.Scope switch
+
+        // Delete destination-only entries first, then insert source entries in their workbook order.
+        var targets = selection.Where(selected => PositionOf(selected, source) > 0 ||
+            PositionOf(selected, destination) > 0).OrderBy(selected => PositionOf(selected, source)).ToArray();
+        var deletes = targets.Count(selected => PositionOf(selected, source) == 0);
+        var unit = target.Scope == ChangeScope.Row ? "行" : "列";
+        var suffix = "";
+        if (targets.Length > 1)
         {
-            ChangeScope.Row => row!.Positions[side] > 0,
-            ChangeScope.Column => column!.Positions[side] > 0,
-            ChangeScope.Sheet => sheet.Data[side] is not null,
-            _ => true
-        };
-        var deletes = !Exists(source) && Exists(destination);
-        var suffix = deletes ? target.Scope switch
-        {
-            ChangeScope.Row => "（删除该行）",
-            ChangeScope.Column => "（删除该列）",
-            _ => "（删除工作表）"
-        } : "";
+            var removal = deletes > 0 ? $"，含删除 {deletes} {unit}" : "";
+            suffix = $"（{targets.Length} {unit}{removal}）";
+        }
+        else if (deletes > 0)
+            suffix = target.Scope == ChangeScope.Sheet ? "（删除工作表）" : $"（删除该{unit}）";
+
         string? blocked = null;
         if (!history!.CanEdit(destination))
-            blocked = "输入和目标指向同一文件，无法执行此合并。";
-        else if (target.Scope != ChangeScope.Sheet && (sourceSheet is null || targetSheet is null))
-            blocked = "请先合并整张工作表。";
+            blocked = "输入和目标指向同一文件，无法复制。";
+        else if (target.Scope != ChangeScope.Sheet && (sheet.Data[source] is null || sheet.Data[destination] is null))
+            blocked = "请先复制整张工作表。";
         else if (target.Scope == ChangeScope.Cell)
         {
-            if (row!.Issue is not null)
-                blocked = "此行无法唯一匹配，请先调整主键或合并整行。";
+            var row = sheet.RowsById[target.Row];
+            var column = sheet.ColumnsById[target.Column];
+            if (row.Issue is not null)
+                blocked = "此行无法唯一匹配，请先调整主键或复制整行。";
             else if (row.Positions[source] == 0 || row.Positions[destination] == 0 ||
-                column!.Positions[source] == 0 || column.Positions[destination] == 0)
-                blocked = "请先合并对应的行或列。";
+                column.Positions[source] == 0 || column.Positions[destination] == 0)
+                blocked = "请先复制对应的行或列。";
             else if (sheet.Value(source, row, column) == sheet.Value(destination, row, column))
                 blocked = "两侧单元格的内容相同。";
         }
-        else if (!Exists(source) && !Exists(destination))
-            blocked = "两侧都没有要合并的内容。";
+        else if (targets.Length == 0)
+            blocked = "两侧都没有要复制的内容。";
 
         var option = new MenuItem
         {
-            Header = $"{action}到{targetName}{suffix}",
+            Header = $"复制到{targetName}{suffix}",
             IsEnabled = blocked is null,
             ToolTip = blocked ?? $"点击顶部「保存」后写入 {history.TargetPath(destination)}"
         };
         ToolTipService.SetShowOnDisabled(option, true);
         option.Click += async (_, _) => await StageChange(item, destination,
-            operation => operation.Take(item.Match, target, source));
+            operation => operation.TakeMany(item.Match, targets, source));
         return option;
     }
 
@@ -182,10 +193,14 @@ public partial class MainWindow
         await Busy("正在应用改动…", async token =>
         {
             if (sheets.Any(sheet => sheet.Alignment is null)) await LoadAll(token);
-            var operation = new MergeSession(destination, false);
-            foreach (var sheet in sheets) operation.Register(sheet.Alignment!);
-            change(operation);
-            if (await Task.Run(() => session.Apply(operation, token), token))
+            var alignments = sheets.Select(sheet => sheet.Alignment!).ToArray();
+            if (await Task.Run(() =>
+            {
+                var operation = new MergeSession(destination, false);
+                foreach (var alignment in alignments) operation.Register(alignment);
+                change(operation);
+                return session.Apply(operation, token);
+            }, token))
                 await RefreshAfterEdit("已修改，等待保存");
         }, allowSheetSelection: true);
     }

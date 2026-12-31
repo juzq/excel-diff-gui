@@ -33,6 +33,7 @@ public partial class MainWindow
 
     private void ResetSelection()
     {
+        ClearHeaderSelection();
         selectedRow = 0;
         selectedColumn = 0;
         selectedTarget = null;
@@ -49,6 +50,7 @@ public partial class MainWindow
         var rebuildRows = grids.Filter != filter || !ReferenceEquals(grids.Result, result);
         if (!switchGrids && !rebuildRows && !selectTarget) return;
 
+        ClearHeaderSelection();
         syncingCells = true;
         syncingScroll = true;
         try
@@ -191,8 +193,9 @@ public partial class MainWindow
             var grid = new ComparisonGrid { Style = style, IsReadOnly = true };
             grid.Loaded += OnGridLoaded;
             grid.CurrentCellChanged += OnCurrentCell;
+            grid.PreviewMouseLeftButtonDown += OnSelectHeader;
             grid.PreviewMouseLeftButtonDown += OnEditCell;
-            grid.PreviewMouseRightButtonUp += OnMergeMenu;
+            grid.PreviewMouseRightButtonUp += OnCopyMenu;
             return grid;
         }
     }
@@ -258,7 +261,11 @@ public partial class MainWindow
         grid.EnableColumnVirtualization = gridColumnCount > NonVirtualizedDataColumnLimit;
         grid.Columns.Add(existing.GetValueOrDefault(0) ?? new ComparisonColumn(-1, 0, range => ToggleFold(FoldAxis.Rows, range))
         {
-            Header = new GridColumnHeader("行号", "右键合并整张工作表"),
+            Header = new GridColumnHeader("行号", "右键复制整张工作表"),
+            CellStyle = selectedRowHeaderStyle ??= new Style(typeof(DataGridCell))
+            {
+                Triggers = { HeaderSelectionTrigger(ChangeScope.Row, "DataContext.Row.Id") }
+            },
             Width = new(58),
             IsReadOnly = true,
             ElementStyle = RowNumberStyle
@@ -298,7 +305,7 @@ public partial class MainWindow
         grid.FrozenColumnCount = 1;
     }
 
-    private static ComparisonColumn CreateDataColumn(ColumnMatch column, int index, Side side)
+    private ComparisonColumn CreateDataColumn(ColumnMatch column, int index, Side side)
     {
         var matchedLabel = column.Label;
         var position = column.Positions[side];
@@ -308,7 +315,12 @@ public partial class MainWindow
         return new ComparisonColumn(index, column.Id)
         {
             Header = new GridColumnHeader(title.Length == 0 ? address : address + "  " + title,
-                $"{address}  {title}".TrimEnd() + " · 右键合并该列"),
+                $"{address}  {title}".TrimEnd() + " · Ctrl 或 Shift 多选，右键复制"),
+            HeaderStyle = selectedColumnHeaderStyle ??= new Style(typeof(DataGridColumnHeader),
+                (Style)FindResource(typeof(DataGridColumnHeader)))
+            {
+                Triggers = { HeaderSelectionTrigger(ChangeScope.Column, "Column.ColumnId") }
+            },
             MinWidth = 64,
             Width = new(Math.Clamp(matchedLabel.Length * 7 + 24, 118, 245)),
             ElementStyle = CellTextStyle,
@@ -429,6 +441,7 @@ public partial class MainWindow
         if (syncingCells || work is not null || sender is not DataGrid grid ||
             (grid != MineGrid && grid != TheirsGrid) || grid.CurrentCell.Item is not GridRow row ||
             grid.CurrentCell.Column is not ComparisonColumn column) return;
+        ClearHeaderSelection();
         selectedRow = row.Row.Id;
         selectedColumn = column.ColumnId;
         selectedTarget = null;
@@ -471,7 +484,9 @@ public partial class MainWindow
         SelectionText.Text = row is null ? "" : column is null
             ? $"{MineRole} {Position(row.Positions.Mine)}    {TheirRole} {Position(row.Positions.Theirs)}" :
             $"{MineRole} {Point(Side.Mine)}    {TheirRole} {Point(Side.Theirs)}";
-        if (row?.Issue is { } issue) SelectionText.Text += "    " + issue;
+        if (SelectedHeaders is { Count: > 0 } headers && (headers.Count > 1 || row is null))
+            SelectionText.Text = $"已选 {headers.Count} {(selectedColumn == 0 ? "行" : "列")}";
+        else if (row?.Issue is { } issue) SelectionText.Text += "    " + issue;
 
         var conflict = result is null ? null : ConflictFor(result);
         ConflictBanner.Visibility = conflict is not null ||
@@ -598,7 +613,7 @@ public partial class MainWindow
         public RowMatch Row => row;
         public string Number => Position(row.Positions[side]);
         public string RowTip => (row.Issue is null ? "" : row.Issue + " · ") +
-            $"原版 {Position(row.Positions.Base)} / 左侧 {Position(row.Positions.Mine)} / 右侧 {Position(row.Positions.Theirs)} · 右键合并该行";
+            $"原版 {Position(row.Positions.Base)} / 左侧 {Position(row.Positions.Mine)} / 右侧 {Position(row.Positions.Theirs)} · Ctrl 或 Shift 多选，右键复制";
 
         public void Update(SheetAlignment nextAlignment, RowMatch nextRow, ResultSheet? nextResult)
         {

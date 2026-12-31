@@ -46,17 +46,17 @@ public sealed class MergeSession(Side bottom, bool threeWay)
         foreach (var action in history.Reverse())
         {
             if (action.Match != alignment.Match) { rebuilt.Add(action); continue; }
-            var target = Remap(action, alignment);
+            var targets = action.Targets.Select(target => Remap(action.Previous.Alignment, target, alignment)).ToArray();
             try
             {
-                var next = action.Source is { } side ? Apply(result.Copy(), target, side) :
-                    EditValue(result, target, action.Value!.Value);
-                rebuilt.Add(action with { Previous = result, Target = target });
+                var next = action.Source is { } side ? ApplySelection(result, targets, side) :
+                    EditValue(result, targets[0], action.Value!.Value);
+                rebuilt.Add(action with { Previous = result, Targets = targets });
                 result = next;
             }
             catch (InvalidOperationException error)
             {
-                throw new InvalidOperationException($"已选操作待确认。{Describe(action)}。{error.Message}", error);
+                throw new InvalidOperationException($"已选操作待确认。{Describe(action.Previous.Alignment, action.Targets[0])}。{error.Message}", error);
             }
         }
 
@@ -80,19 +80,34 @@ public sealed class MergeSession(Side bottom, bool threeWay)
         return action.Match;
     }
 
-    public void Take(SheetMatch match, ChangeTarget target, Side side)
+    public void Take(SheetMatch match, ChangeTarget target, Side side) => TakeMany(match, [target], side);
+
+    public void TakeMany(SheetMatch match, IReadOnlyList<ChangeTarget> targets, Side side)
     {
+        if (targets.Count == 0) return;
         var result = results[match];
-        if (target.Row != 0 && result.Alignment.RowsById[target.Row].Issue is not null && target.Scope == ChangeScope.Cell)
-            throw new InvalidOperationException("此行无法唯一匹配。请选择整行明确采纳或修改主键规则。");
-        Commit(result, Apply(result.Copy(), target, side), target, side, null);
+        var selection = targets.ToArray();
+        Commit(result, ApplySelection(result, selection, side), selection, side, null);
+    }
+
+    private static ResultSheet ApplySelection(ResultSheet result, IReadOnlyList<ChangeTarget> targets, Side side)
+    {
+        var next = result.Copy();
+        foreach (var target in targets)
+        {
+            if (target.Scope == ChangeScope.Cell && target.Row != 0 &&
+                result.Alignment.RowsById[target.Row].Issue is not null)
+                throw new InvalidOperationException("此行无法唯一匹配。请选择整行明确采纳或修改主键规则。");
+            next = Apply(next, target, side);
+        }
+        return next;
     }
 
     public void Edit(SheetMatch match, int row, int column, CellValue value)
     {
         var result = results[match];
         var target = new ChangeTarget(ChangeScope.Cell, row, column);
-        Commit(result, EditValue(result, target, value), target, null, value);
+        Commit(result, EditValue(result, target, value), [target], null, value);
     }
 
     private static ResultSheet EditValue(ResultSheet result, ChangeTarget target, CellValue value)
@@ -105,9 +120,9 @@ public sealed class MergeSession(Side bottom, bool threeWay)
         return next;
     }
 
-    private void Commit(ResultSheet previous, ResultSheet next, ChangeTarget target, Side? source, CellValue? value)
+    private void Commit(ResultSheet previous, ResultSheet next, ChangeTarget[] targets, Side? source, CellValue? value)
     {
-        history.Push(new(previous.Alignment.Match, previous, target, source, value));
+        history.Push(new(previous.Alignment.Match, previous, targets, source, value));
         results[previous.Alignment.Match] = next;
     }
 
@@ -117,12 +132,10 @@ public sealed class MergeSession(Side bottom, bool threeWay)
         return threeWay ? MergeThree(result) : result;
     }
 
-    private sealed record AppliedAction(SheetMatch Match, ResultSheet Previous, ChangeTarget Target, Side? Source, CellValue? Value);
+    private sealed record AppliedAction(SheetMatch Match, ResultSheet Previous, ChangeTarget[] Targets, Side? Source, CellValue? Value);
 
-    private static ChangeTarget Remap(AppliedAction action, SheetAlignment alignment)
+    private static ChangeTarget Remap(SheetAlignment previous, ChangeTarget target, SheetAlignment alignment)
     {
-        var previous = action.Previous.Alignment;
-        var target = action.Target;
         bool Overlaps(BySide<int> original, BySide<int> candidate) =>
             original.Base > 0 && original.Base == candidate.Base ||
             original.Mine > 0 && original.Mine == candidate.Mine ||
@@ -131,31 +144,30 @@ public sealed class MergeSession(Side bottom, bool threeWay)
         {
             var matches = candidates.Take(2).ToArray();
             if (matches.Length != 1)
-                throw new InvalidOperationException($"已选操作待确认。{Describe(action)} 无法唯一定位，请撤销该操作后重试。");
+                throw new InvalidOperationException($"已选操作待确认。{Describe(previous, target)} 无法唯一定位，请撤销该操作后重试。");
             return matches[0];
         }
         if (target.Row > 0)
             target = target with { Row = OneOrPending(alignment.Rows.Where(row =>
-                Overlaps(previous.RowsById[action.Target.Row].Positions, row.Positions) &&
+                Overlaps(previous.RowsById[target.Row].Positions, row.Positions) &&
                 (target.Scope != ChangeScope.Cell || row.Issue is null)).Select(row => row.Id)) };
         if (target.Column > 0)
             target = target with { Column = OneOrPending(alignment.Columns.Where(column =>
-                Overlaps(previous.ColumnsById[action.Target.Column].Positions, column.Positions)).Select(column => column.Id)) };
+                Overlaps(previous.ColumnsById[target.Column].Positions, column.Positions)).Select(column => column.Id)) };
         return target;
     }
 
-    private static string Describe(AppliedAction action)
+    private static string Describe(SheetAlignment sheet, ChangeTarget target)
     {
-        var sheet = action.Previous.Alignment;
         var position = "";
-        if (action.Target.Row > 0)
+        if (target.Row > 0)
         {
-            var row = sheet.RowsById[action.Target.Row].Positions;
+            var row = sheet.RowsById[target.Row].Positions;
             position += $"，原位置行号 {row.Base}/{row.Mine}/{row.Theirs}";
         }
-        if (action.Target.Column > 0)
+        if (target.Column > 0)
         {
-            var column = sheet.ColumnsById[action.Target.Column].Positions;
+            var column = sheet.ColumnsById[target.Column].Positions;
             position += $"，原位置列号 {Address.Letters(column.Base)}/{Address.Letters(column.Mine)}/{Address.Letters(column.Theirs)}";
         }
         return $"工作表「{sheet.Match.Label}」{position}";
@@ -182,24 +194,26 @@ public sealed class MergeSession(Side bottom, bool threeWay)
                 if (exists) result = result with { Name = alignment.Data[side]!.Name };
                 break;
             case ChangeScope.Row:
-                if (row!.Positions[side] > 0 && result.Present)
+                var copyRow = row!.Positions[side] > 0 && result.Present;
+                if (copyRow)
                 {
                     Ensure(result.Rows, row.Id, id => alignment.RowsById[id].Positions[side]);
                     foreach (var id in result.Columns.Where(id => alignment.ColumnsById[id].Positions[side] > 0))
                         result.Overrides[(row.Id, id)] = new(alignment.Value(side, row, alignment.ColumnsById[id]), side);
                 }
                 else result.Rows.Remove(row.Id);
-                ClearAssociated(result, target);
+                ClearAssociated(result, target, removing: !copyRow);
                 break;
             case ChangeScope.Column:
-                if (col!.Positions[side] > 0 && result.Present)
+                var copyColumn = col!.Positions[side] > 0 && result.Present;
+                if (copyColumn)
                 {
                     Ensure(result.Columns, col.Id, id => alignment.ColumnsById[id].Positions[side]);
                     foreach (var id in result.Rows.Where(id => alignment.RowsById[id].Positions[side] > 0))
                         result.Overrides[(id, col.Id)] = new(alignment.Value(side, alignment.RowsById[id], col), side);
                 }
                 else result.Columns.Remove(col.Id);
-                ClearAssociated(result, target);
+                ClearAssociated(result, target, removing: !copyColumn);
                 break;
             case ChangeScope.Cell:
                 if (!result.Present || !result.Rows.Contains(row!.Id) || !result.Columns.Contains(col!.Id))
@@ -219,14 +233,14 @@ public sealed class MergeSession(Side bottom, bool threeWay)
         return result;
     }
 
-    private static void ClearAssociated(ResultSheet result, ChangeTarget scope)
+    private static void ClearAssociated(ResultSheet result, ChangeTarget scope, bool removing)
     {
         foreach (var item in result.Conflicts.Keys.Where(target => target.Scope == ChangeScope.Cell &&
             (scope.Row != 0 && scope.Row == target.Row || scope.Column != 0 && scope.Column == target.Column)).ToArray())
             result.Conflicts.Remove(item);
+        if (!removing) return;
         foreach (var item in result.Overrides.Keys.Where(address =>
-            scope.Row != 0 && scope.Row == address.Row && !result.Rows.Contains(scope.Row) ||
-            scope.Column != 0 && scope.Column == address.Column && !result.Columns.Contains(scope.Column)).ToArray())
+            scope.Row != 0 && scope.Row == address.Row || scope.Column != 0 && scope.Column == address.Column).ToArray())
             result.Overrides.Remove(item);
     }
 

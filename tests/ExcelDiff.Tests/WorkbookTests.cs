@@ -386,6 +386,40 @@ public sealed class WorkbookTests
     }
 
     [Fact]
+    public void AppliesAndUndoesMultipleSelectionsAsOneChange()
+    {
+        using var temp = new WorkArea("批量选择");
+        var headers = new[] { T("id"), T("first"), T("second") };
+        var left = Create(temp.File("左侧.xlsx"), [Grid("任务", headers, [N(1), N(10), N(11)], [N(2), N(20), N(21)])]);
+        var right = Create(temp.File("右侧.xlsx"), [Grid("任务", headers, [N(1), N(30), N(31)], [N(2), N(40), N(41)])]);
+        var (_, merge) = Session(null, left, right);
+        var alignment = merge.Results.Single().Alignment;
+        var rows = alignment.Rows.Where(row => row.Positions.Mine > 1).ToArray();
+        var valueColumns = alignment.Columns.Where(column => column.Positions.Mine > 1).ToArray();
+        var rowTargets = rows.Select(row => new ChangeTarget(ChangeScope.Row, row.Id)).ToArray();
+        var columnTargets = valueColumns.Select(column => new ChangeTarget(ChangeScope.Column, Column: column.Id)).ToArray();
+
+        merge.TakeMany(alignment.Match, rowTargets, Side.Theirs);
+        merge.Reconfigure(new(alignment.Match));
+        Assert.Equal(N(30), merge.Get(alignment.Match)!.Cell(rows[0].Id, valueColumns[0].Id).Value);
+        Assert.Equal(N(41), merge.Get(alignment.Match)!.Cell(rows[1].Id, valueColumns[1].Id).Value);
+        Assert.Equal(alignment.Match, merge.Undo());
+        Assert.False(merge.CanUndo);
+
+        var before = merge.Get(alignment.Match);
+        Assert.Throws<KeyNotFoundException>(() => merge.TakeMany(alignment.Match,
+            [columnTargets[0], new(ChangeScope.Column, Column: int.MaxValue)], Side.Theirs));
+        Assert.Same(before, merge.Get(alignment.Match));
+        Assert.False(merge.CanUndo);
+
+        merge.TakeMany(alignment.Match, columnTargets, Side.Theirs);
+        Assert.Equal(N(31), merge.Get(alignment.Match)!.Cell(rows[0].Id, valueColumns[1].Id).Value);
+        Assert.Equal(N(40), merge.Get(alignment.Match)!.Cell(rows[1].Id, valueColumns[0].Id).Value);
+        Assert.Equal(alignment.Match, merge.Undo());
+        Assert.False(merge.CanUndo);
+    }
+
+    [Fact]
     public void RollsBackBothTargetsOnSaveFailureAndKeepsPendingEdits()
     {
         using var temp = new WorkArea("批量保存失败");
